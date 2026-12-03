@@ -1,5 +1,9 @@
 # Changelog
 
+## [v2.3.0](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.2.0...v2.3.0) - 2026-12-03
+
+- feat: 社内メモの本文にアイコン画像をアップロードして入れられるようにする by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/20
+
 ## [v2.2.0](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.1.0...v2.2.0) - 2026-12-03
 
 - feat: add_internal_note で本文を HTML でも投稿できるようにする by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/18
