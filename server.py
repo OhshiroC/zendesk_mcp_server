@@ -704,13 +704,14 @@ def _get_access_token(force_refresh: bool = False) -> str:
 # ── Zendesk API ヘルパー ──────────────────────────────────
 
 def zd_request(url: str, method: str = "GET", payload: dict | None = None,
-               timeout: int = 20) -> dict:
-    """Bearer トークン付きで Zendesk API を呼ぶ。401 のときは 1 度だけトークンを更新して再試行する。"""
-    data = json.dumps(payload).encode() if payload is not None else None
+               timeout: int = 20, raw: bytes | None = None, content_type: str | None = None) -> dict:
+    """Bearer トークン付きで Zendesk API を呼ぶ。401 のときは 1 度だけトークンを更新して再試行する。
+    raw を渡すと、JSON ではなくそのバイト列を content_type で送る (ファイルのアップロード用)。"""
+    data = raw if raw is not None else (json.dumps(payload).encode() if payload is not None else None)
     for attempt in range(2):
         headers = {"Authorization": f"Bearer {_get_access_token(force_refresh=attempt > 0)}"}
         if data is not None:
-            headers["Content-Type"] = "application/json"
+            headers["Content-Type"] = content_type if raw is not None else "application/json"
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
@@ -734,6 +735,12 @@ def zd_post(path: str, payload: dict) -> dict:
 
 def zd_put(path: str, payload: dict) -> dict:
     return zd_request(f"{ZENDESK_BASE}{path}", "PUT", payload)
+
+
+def zd_upload(filename: str, data: bytes, content_type: str) -> dict:
+    """ファイルを Zendesk にアップロードし、upload オブジェクト (token と attachment) を返す。"""
+    url = f"{ZENDESK_BASE}/uploads.json?" + urllib.parse.urlencode({"filename": filename})
+    return zd_request(url, "POST", raw=data, content_type=content_type, timeout=60).get("upload") or {}
 
 
 def zd_get_all(path: str, result_key: str, params: dict | None = None,
@@ -966,7 +973,10 @@ TOOLS = [
             "本文は format=\"markdown\"（デフォルト。Zendesk が Markdown として表示する）か format=\"html\" で書く。"
             "画像の大きさを指定したいとき（例: アプリのアイコンを文中に 16px で入れる）は html にし、"
             "<img src=\"...\" alt=\"...\" width=\"16\" height=\"16\"> のように width と height の両方を付ける"
-            "（height だけだと Zendesk の画面では元の大きさで表示される）"
+            "（height だけだと Zendesk の画面では元の大きさで表示される）。"
+            "設定の「アイコン画像のフォルダ」にある PNG は、html の本文に {{icon:ファイル名.png|代替テキスト}} と書くと、"
+            "投稿時にアップロードして社内メモに添付し、その画像を 16px の <img> に置き換える"
+            "（代替テキストは省略可。markdown では使えない）"
         ),
         "inputSchema": {
             "type": "object",
@@ -1927,6 +1937,15 @@ def tool_update_kb_article(args: dict) -> str:
 # いずれの場合も、監査ログ上の更新者 (updater) はログイン中の本人として残る。
 ZENDESK_NOTE_AUTHOR_ID = (os.environ.get("ZENDESK_NOTE_AUTHOR_ID") or "").strip()
 
+# 本文の {{icon:...}} で使うアイコン画像のフォルダ。未設定なら {{icon:...}} は使えない。
+ZENDESK_ICON_DIR = (os.environ.get("ZENDESK_ICON_DIR") or "").strip()
+
+_ICON_RE = re.compile(r"\{\{icon:([^|{}]*)(?:\|([^{}]*))?\}\}")
+_ICON_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.png")
+_ICON_MAX_BYTES = 1024 * 1024
+_ICON_MAX_COUNT = 20
+_ICON_SIZE_PX = 16
+
 _AGENT_ROLES = ("agent", "admin")
 _NOTE_AUTHOR_CACHE: dict[int, str] = {}  # user_id -> 表示名 (検証済みのもの)
 
@@ -1958,6 +1977,55 @@ def _html_to_text(markup: str) -> str:
     return html.unescape(re.sub(r"<[^>]*>", "", markup or ""))
 
 
+def _read_icon(name: str) -> bytes:
+    """アイコン画像のフォルダから PNG を読む。フォルダの外や PNG 以外は読まない。"""
+    if not _ICON_NAME_RE.fullmatch(name):
+        raise ValueError(f"アイコンのファイル名が不正です: {name!r}（英数字・._- の .png のみ）")
+    root = os.path.realpath(os.path.expanduser(ZENDESK_ICON_DIR))
+    path = os.path.realpath(os.path.join(root, name))
+    if os.path.dirname(path) != root:
+        raise ValueError(f"アイコンのファイル名が不正です: {name!r}")
+    if not os.path.isfile(path):
+        raise ValueError(f"アイコンが見つかりません: {name}")
+    if os.path.getsize(path) > _ICON_MAX_BYTES:
+        raise ValueError(f"アイコンのファイルが大きすぎます（1MB まで）: {name}")
+    with open(path, "rb") as f:
+        data = f.read()
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError(f"PNG ではありません: {name}")
+    return data
+
+
+def _embed_icons(body: str) -> tuple[str, list[str], list[str]]:
+    """本文の {{icon:...}} をアップロードした画像の <img> に置き換える。
+    (置き換えた本文, アップロードの token 一覧, 添付したファイル名一覧) を返す。
+    1 つでも読めないアイコンがあれば、何もアップロードせずに ValueError を出す。"""
+    names = list(dict.fromkeys(m.group(1).strip() for m in _ICON_RE.finditer(body)))
+    if not names:
+        return body, [], []
+    if not ZENDESK_ICON_DIR:
+        raise ValueError("本文に {{icon:...}} がありますが、拡張機能の設定「アイコン画像のフォルダ」が空です。")
+    if len(names) > _ICON_MAX_COUNT:
+        raise ValueError(f"1 件の社内メモに入れられるアイコンは {_ICON_MAX_COUNT} 種類までです（{len(names)} 種類）。")
+    files = {name: _read_icon(name) for name in names}
+    urls, tokens = {}, []
+    for name, data in files.items():
+        upload = zd_upload(name, data, "image/png")
+        url = (upload.get("attachment") or {}).get("content_url")
+        if not upload.get("token") or not url:
+            raise RuntimeError(f"アイコンのアップロード結果が想定と違います: {name}")
+        urls[name] = url
+        tokens.append(upload["token"])
+
+    def to_img(m: re.Match) -> str:
+        name = m.group(1).strip()
+        alt = (m.group(2) or "").strip()
+        return (f'<img src="{html.escape(urls[name], quote=True)}" alt="{html.escape(alt, quote=True)}" '
+                f'width="{_ICON_SIZE_PX}" height="{_ICON_SIZE_PX}">')
+
+    return _ICON_RE.sub(to_img, body), tokens, list(files)
+
+
 def tool_add_internal_note(args: dict) -> str:
     if not ENABLE_SENSITIVE_WRITES:
         return "社内メモの投稿は無効化されています。拡張機能の設定で「社内メモ投稿・記事公開を許可」をオンにしてください。"
@@ -1979,12 +2047,21 @@ def tool_add_internal_note(args: dict) -> str:
         elif not is_html and not body.lstrip().startswith(DRAFT_MARKER):
             body = f"{DRAFT_MARKER}\n{body}"
 
+    if not is_html and _ICON_RE.search(body):
+        return "{{icon:...}} は format=\"html\" のときだけ使えます。"
+    try:
+        body, upload_tokens, icon_names = _embed_icons(body) if is_html else (body, [], [])
+    except ValueError as e:
+        return f"{e} 社内メモは投稿していません。"
+
     author_id = _note_author_id()
     author_label = "ログイン中のユーザー"
     if author_id is not None:
         author_label = f"{_verify_note_author(author_id)}（ID: {author_id}）"
 
     comment = {"html_body" if is_html else "body": body, "public": False}
+    if upload_tokens:
+        comment["uploads"] = upload_tokens
     if author_id is not None:
         comment["author_id"] = author_id
     data   = zd_put(f"/tickets/{tid}.json", {"ticket": {"comment": comment}})
@@ -2015,6 +2092,8 @@ def tool_add_internal_note(args: dict) -> str:
         f"種類: {'返信下書き（claude_draft タグを付与）' if kind == 'draft' else '社内メモ'}",
         f"形式: {'HTML' if is_html else 'Markdown'}",
     ]
+    if icon_names:
+        lines.append(f"添付したアイコン: {len(icon_names)} 個（{', '.join(icon_names)}）")
     if tag_warning:
         lines.append(tag_warning)
     if author_id is not None and note.get("author_id") != author_id:

@@ -254,3 +254,121 @@ def test_unknown_format_refused(enabled, zd):
 def test_html_public_flag_in_args_is_ignored(enabled, zd):
     server.tool_add_internal_note({"ticket_id": 42, "body": "<p>b</p>", "format": "html", "public": True})
     assert zd[1].call_args[0][1]["ticket"]["comment"] == {"html_body": "<p>b</p>", "public": False}
+
+
+# ── 本文の {{icon:...}} (アイコンのアップロード) ─────────────
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+
+@pytest.fixture
+def icon_dir(tmp_path, monkeypatch):
+    (tmp_path / "arrow.png").write_bytes(PNG)
+    (tmp_path / "gear.png").write_bytes(PNG)
+    (tmp_path / "fake.png").write_bytes(b"not a png")
+    (tmp_path / "secret.txt").write_text("secret")
+    monkeypatch.setattr(server, "ZENDESK_ICON_DIR", str(tmp_path))
+    return tmp_path
+
+
+@pytest.fixture
+def uploads(monkeypatch):
+    def fake_upload(name, data, content_type):
+        return {"token": f"tok-{name}", "attachment": {"content_url": f"https://files.example.com/{name}?x=1&y=2"}}
+    up = mock.Mock(side_effect=fake_upload)
+    monkeypatch.setattr(server, "zd_upload", up)
+    return up
+
+
+def _posted(zd):
+    return zd[1].call_args_list[0].args[1]["ticket"]["comment"]
+
+
+def test_icon_uploaded_and_replaced(enabled, zd, icon_dir, uploads):
+    out = server.tool_add_internal_note({
+        "ticket_id": 42, "format": "html",
+        "body": "<p>{{icon:arrow.png|矢印}} をタップ。もう一度 {{icon:arrow.png}}、{{icon:gear.png|歯車}}</p>",
+    })
+    assert [c.args[0] for c in uploads.call_args_list] == ["arrow.png", "gear.png"]
+    assert uploads.call_args_list[0].args[1:] == (PNG, "image/png")
+    comment = _posted(zd)
+    assert comment["uploads"] == ["tok-arrow.png", "tok-gear.png"]
+    assert comment["html_body"] == (
+        '<p><img src="https://files.example.com/arrow.png?x=1&amp;y=2" alt="矢印" width="16" height="16"> をタップ。もう一度 '
+        '<img src="https://files.example.com/arrow.png?x=1&amp;y=2" alt="" width="16" height="16">、'
+        '<img src="https://files.example.com/gear.png?x=1&amp;y=2" alt="歯車" width="16" height="16"></p>'
+    )
+    assert comment["public"] is False
+    assert "添付したアイコン: 2 個" in out
+
+
+def test_alt_text_is_escaped(enabled, zd, icon_dir, uploads):
+    server.tool_add_internal_note({"ticket_id": 42, "format": "html", "body": '<p>{{icon:arrow.png|"><script>}}</p>'})
+    assert 'alt="&quot;&gt;&lt;script&gt;"' in _posted(zd)["html_body"]
+
+
+def test_no_icon_means_no_upload(enabled, zd, icon_dir, uploads):
+    server.tool_add_internal_note({"ticket_id": 42, "format": "html", "body": "<p>b</p>"})
+    uploads.assert_not_called()
+    assert "uploads" not in _posted(zd)
+
+
+@pytest.mark.parametrize("name", ["../arrow.png", "sub/arrow.png", "secret.txt", ".hidden.png", "/etc/passwd.png"])
+def test_bad_icon_name_refused(enabled, zd, icon_dir, uploads, name):
+    out = server.tool_add_internal_note({"ticket_id": 42, "format": "html", "body": f"<p>{{{{icon:{name}}}}}</p>"})
+    assert "投稿していません" in out
+    uploads.assert_not_called()
+    zd[1].assert_not_called()
+
+
+def test_symlink_outside_folder_refused(enabled, zd, icon_dir, uploads, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside") / "x.png"
+    outside.write_bytes(PNG)
+    (icon_dir / "link.png").symlink_to(outside)
+    out = server.tool_add_internal_note({"ticket_id": 42, "format": "html", "body": "<p>{{icon:link.png}}</p>"})
+    assert "不正" in out
+    uploads.assert_not_called()
+
+
+def test_missing_or_non_png_icon_refused_before_any_upload(enabled, zd, icon_dir, uploads):
+    out = server.tool_add_internal_note({"ticket_id": 42, "format": "html", "body": "<p>{{icon:arrow.png}}{{icon:none.png}}</p>"})
+    assert "見つかりません" in out
+    out = server.tool_add_internal_note({"ticket_id": 42, "format": "html", "body": "<p>{{icon:arrow.png}}{{icon:fake.png}}</p>"})
+    assert "PNG ではありません" in out
+    uploads.assert_not_called()
+    zd[1].assert_not_called()
+
+
+def test_icon_without_folder_setting_refused(enabled, zd, uploads, monkeypatch):
+    monkeypatch.setattr(server, "ZENDESK_ICON_DIR", "")
+    out = server.tool_add_internal_note({"ticket_id": 42, "format": "html", "body": "<p>{{icon:arrow.png}}</p>"})
+    assert "アイコン画像のフォルダ" in out
+    zd[1].assert_not_called()
+
+
+def test_icon_in_markdown_refused(enabled, zd, icon_dir, uploads):
+    out = server.tool_add_internal_note({"ticket_id": 42, "body": "{{icon:arrow.png}} をタップ"})
+    assert "html" in out
+    uploads.assert_not_called()
+    zd[1].assert_not_called()
+
+
+def test_too_many_icons_refused(enabled, zd, icon_dir, uploads):
+    body = "".join(f"{{{{icon:i{n}.png}}}}" for n in range(server._ICON_MAX_COUNT + 1))
+    out = server.tool_add_internal_note({"ticket_id": 42, "format": "html", "body": body})
+    assert "種類まで" in out
+    uploads.assert_not_called()
+
+
+def test_icon_draft_keeps_marker_first(enabled, zd, icon_dir, uploads):
+    server.tool_add_internal_note({"ticket_id": 42, "format": "html", "kind": "draft", "body": "<p>{{icon:arrow.png}}</p>"})
+    assert _posted(zd)["html_body"].startswith("<p>【返信下書き】</p><p><img ")
+
+
+def test_zd_upload_sends_raw_png(monkeypatch):
+    req = mock.Mock(return_value={"upload": {"token": "t"}})
+    monkeypatch.setattr(server, "zd_request", req)
+    assert server.zd_upload("a b.png", PNG, "image/png") == {"token": "t"}
+    url, method = req.call_args.args
+    assert url.endswith("/uploads.json?filename=a+b.png") and method == "POST"
+    assert req.call_args.kwargs["raw"] == PNG and req.call_args.kwargs["content_type"] == "image/png"

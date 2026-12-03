@@ -24,6 +24,7 @@
         "ZENDESK_MASK_PII": "${user_config.mask_pii}",
         "ZENDESK_ENABLE_SENSITIVE_WRITES": "${user_config.enable_sensitive_writes}",
         "ZENDESK_NOTE_AUTHOR_ID": "${user_config.note_author_id}",
+        "ZENDESK_ICON_DIR": "${user_config.icon_dir}",
         "PYTHONUTF8": "1"
       }
     }
@@ -59,6 +60,13 @@
       "type": "string",
       "title": "社内メモの投稿者ID（任意）",
       "description": "社内メモの投稿者にする Zendesk ユーザーのID（例: Claude 用に作ったエージェント）。Claude が書いたメモだと分かるようにしたい場合に指定します。空欄ならログイン中の本人が投稿者になります。指定できるのはエージェント/管理者のみです。どちらの場合も、更新履歴にはログイン中の本人が更新者として残ります。",
+      "required": false,
+      "default": ""
+    },
+    "icon_dir": {
+      "type": "directory",
+      "title": "アイコン画像のフォルダ（任意）",
+      "description": "社内メモの本文（HTML）に {{icon:ファイル名.png}} と書いたときに使う PNG を置いたフォルダ。投稿時にこのフォルダの画像を Zendesk にアップロードして社内メモに添付し、16px の画像として本文に入れます。このフォルダの直下にある .png だけを読みます。空欄なら {{icon:...}} は使えません。",
       "required": false,
       "default": ""
     }
