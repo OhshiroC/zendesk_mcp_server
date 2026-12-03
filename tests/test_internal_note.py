@@ -77,7 +77,7 @@ def test_enabled_lists_tool(enabled):
 
 def test_tool_schema_has_no_public_or_author_switch():
     tool = next(t for t in server.TOOLS if t["name"] == "add_internal_note")
-    assert set(tool["inputSchema"]["properties"]) == {"ticket_id", "body", "kind"}
+    assert set(tool["inputSchema"]["properties"]) == {"ticket_id", "body", "kind", "format"}
 
 
 # ── 種類 (memo / draft) ───────────────────────────────
@@ -202,3 +202,55 @@ def test_kb_draft_update_still_allowed_when_disabled(monkeypatch, zd):
 def test_kb_publish_allowed_when_enabled(enabled, zd):
     zd[1].return_value = {"translation": {"draft": False, "title": "t"}}
     assert "公開済み" in server.tool_update_kb_article({"article_id": 1, "draft": False})
+
+
+# ── 本文の形式 (markdown / html) ─────────────────────────
+
+ICON = '<img src="https://help.example.com/images/icon.png" alt="矢印" width="16" height="16">'
+
+
+def test_markdown_is_default_and_sent_as_body(enabled, zd):
+    out = server.tool_add_internal_note({"ticket_id": 42, "body": "**調査メモ**"})
+    assert zd[1].call_args[0][1] == {"ticket": {"comment": {"body": "**調査メモ**", "public": False}}}
+    assert "形式: Markdown" in out
+
+
+def test_html_sent_as_html_body_unchanged(enabled, zd):
+    body = f"<p>{ICON} をタップ</p>"
+    out = server.tool_add_internal_note({"ticket_id": 42, "body": body, "format": "html"})
+    assert zd[1].call_args[0][1] == {"ticket": {"comment": {"html_body": body, "public": False}}}
+    assert "形式: HTML" in out
+
+
+def test_html_draft_adds_marker_paragraph(enabled, zd):
+    server.tool_add_internal_note({"ticket_id": 42, "body": "<p>本文</p>", "kind": "draft", "format": "html"})
+    c1, c2 = zd[1].call_args_list
+    assert c1.args[1]["ticket"]["comment"]["html_body"] == "<p>【返信下書き】</p><p>本文</p>"
+    assert c2.args == ("/tickets/42/tags.json", {"tags": [server.DRAFT_TAG]})
+
+
+def test_html_draft_marker_not_duplicated(enabled, zd):
+    body = "<p>【返信下書き】</p><p>本文</p>"
+    server.tool_add_internal_note({"ticket_id": 42, "body": body, "kind": "draft", "format": "html"})
+    assert zd[1].call_args_list[0].args[1]["ticket"]["comment"]["html_body"] == body
+
+
+@pytest.mark.parametrize("body", ["<p></p>", "<p> <br> </p>", "&nbsp;"])
+def test_html_without_text_refused(enabled, zd, body):
+    assert "空" in server.tool_add_internal_note({"ticket_id": 42, "body": body, "format": "html"})
+    zd[1].assert_not_called()
+
+
+def test_html_image_only_is_not_empty(enabled, zd):
+    server.tool_add_internal_note({"ticket_id": 42, "body": f"<p>{ICON}</p>", "format": "html"})
+    zd[1].assert_called_once()
+
+
+def test_unknown_format_refused(enabled, zd):
+    assert "markdown か html" in server.tool_add_internal_note({"ticket_id": 42, "body": "b", "format": "text"})
+    zd[1].assert_not_called()
+
+
+def test_html_public_flag_in_args_is_ignored(enabled, zd):
+    server.tool_add_internal_note({"ticket_id": 42, "body": "<p>b</p>", "format": "html", "public": True})
+    assert zd[1].call_args[0][1]["ticket"]["comment"] == {"html_body": "<p>b</p>", "public": False}
