@@ -299,7 +299,7 @@ def test_icon_uploaded_and_replaced(enabled, zd, icon_dir, uploads):
         '<img src="https://files.example.com/gear.png?x=1&amp;y=2" alt="歯車" width="16" height="16"></p>'
     )
     assert comment["public"] is False
-    assert "添付したアイコン: 2 個" in out
+    assert "添付した画像: 2 個" in out
 
 
 def test_alt_text_is_escaped(enabled, zd, icon_dir, uploads):
