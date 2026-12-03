@@ -962,13 +962,19 @@ TOOLS = [
             "チケットに社内メモ（非公開コメント・顧客には見えない）を追加する。公開返信は送れない。"
             "顧客への返信の下書きを残すときだけ kind=\"draft\" にする（本文先頭に【返信下書き】、チケットに claude_draft タグが付き、"
             "compare_draft_replies で実際の返信と比較できるようになる）。調査メモ・引き継ぎ等は kind=\"memo\"（デフォルト）。"
-            "本文に [EMAIL] などのマスク用プレースホルダを含めないこと"
+            "本文に [EMAIL] などのマスク用プレースホルダを含めないこと。"
+            "本文は format=\"markdown\"（デフォルト。Zendesk が Markdown として表示する）か format=\"html\" で書く。"
+            "画像の大きさを指定したいとき（例: アプリのアイコンを文中に 16px で入れる）は html にし、"
+            "<img src=\"...\" alt=\"...\" width=\"16\" height=\"16\"> のように width と height の両方を付ける"
+            "（height だけだと Zendesk の画面では元の大きさで表示される）"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "ticket_id": {"type": "integer", "description": "社内メモを追加するチケットID"},
-                "body":      {"type": "string",  "description": "社内メモの本文（プレーンテキスト）"},
+                "body":      {"type": "string",  "description": "社内メモの本文（format に従って Markdown か HTML で書く）"},
+                "format":    {"type": "string",  "enum": ["markdown", "html"], "default": "markdown",
+                              "description": "markdown: 本文を Markdown として投稿（デフォルト） / html: 本文を HTML として投稿"},
                 "kind":      {"type": "string",  "enum": ["memo", "draft"], "default": "memo",
                               "description": "memo: 通常の社内メモ（デフォルト） / draft: 顧客への返信の下書き"},
             },
@@ -1947,25 +1953,38 @@ def _verify_note_author(user_id: int) -> str:
     return _NOTE_AUTHOR_CACHE[user_id]
 
 
+def _html_to_text(markup: str) -> str:
+    """HTML からタグを除いた文字だけを返す（空の本文と下書きの目印の判定用）。"""
+    return html.unescape(re.sub(r"<[^>]*>", "", markup or ""))
+
+
 def tool_add_internal_note(args: dict) -> str:
     if not ENABLE_SENSITIVE_WRITES:
         return "社内メモの投稿は無効化されています。拡張機能の設定で「社内メモ投稿・記事公開を許可」をオンにしてください。"
     tid  = int(args["ticket_id"])
     body = args.get("body") or ""
     kind = args.get("kind") or "memo"
-    if not body.strip():
+    fmt  = args.get("format") or "markdown"
+    if fmt not in ("markdown", "html"):
+        return f"format は markdown か html を指定してください（指定値: {fmt!r}）。"
+    is_html = fmt == "html"
+    has_text = (_html_to_text(body) if is_html else body).strip()
+    if not has_text and not (is_html and re.search(r"<img\b", body, re.I)):
         return "本文が空です。"
     if kind not in ("memo", "draft"):
         return f"kind は memo か draft を指定してください（指定値: {kind!r}）。"
-    if kind == "draft" and not body.lstrip().startswith(DRAFT_MARKER):
-        body = f"{DRAFT_MARKER}\n{body}"
+    if kind == "draft":
+        if is_html and not _html_to_text(body).lstrip().startswith(DRAFT_MARKER):
+            body = f"<p>{DRAFT_MARKER}</p>{body}"
+        elif not is_html and not body.lstrip().startswith(DRAFT_MARKER):
+            body = f"{DRAFT_MARKER}\n{body}"
 
     author_id = _note_author_id()
     author_label = "ログイン中のユーザー"
     if author_id is not None:
         author_label = f"{_verify_note_author(author_id)}（ID: {author_id}）"
 
-    comment = {"body": body, "public": False}
+    comment = {"html_body" if is_html else "body": body, "public": False}
     if author_id is not None:
         comment["author_id"] = author_id
     data   = zd_put(f"/tickets/{tid}.json", {"ticket": {"comment": comment}})
@@ -1994,6 +2013,7 @@ def tool_add_internal_note(args: dict) -> str:
         f"コメントID: {note.get('id')}（非公開を確認済み）",
         f"投稿者: {author_label}",
         f"種類: {'返信下書き（claude_draft タグを付与）' if kind == 'draft' else '社内メモ'}",
+        f"形式: {'HTML' if is_html else 'Markdown'}",
     ]
     if tag_warning:
         lines.append(tag_warning)
