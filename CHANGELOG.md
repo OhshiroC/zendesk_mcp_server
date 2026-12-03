@@ -1,5 +1,9 @@
 # Changelog
 
+## [v2.1.1](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.1.0...v2.1.1) - 2026-12-03
+
+- feat: add_internal_note で本文を HTML でも投稿できるようにする by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/18
+
 ## [v2.1.0](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.0.2...v2.1.0) - 2026-11-10
 
 - feat: 返信下書きと実際の返信を比較できるようにする by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/13
