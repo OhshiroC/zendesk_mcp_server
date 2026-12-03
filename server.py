@@ -998,7 +998,7 @@ TOOLS = [
             "{{image:/絶対パス/画像.png|代替テキスト|大きさ}} は手元の任意の画像（PNG・JPEG・GIF・WebP。スクリーンショットなど）。"
             "大きさは width=数字 か height=数字（px）で、片方を書くともう片方は縦横比を保って決まる。"
             "大きさを省略すると icon は 16px、image は元の大きさ。代替テキストと大きさは省略可"
-            "（例: {{icon:app-icon-chevron.png|＞}}、{{image:/Users/me/shot.png|設定画面|width=300}}）"
+            "（例: {{icon:arrow.png|＞}}、{{image:/Users/me/shot.png|設定画面|width=300}}）"
         ),
         "inputSchema": {
             "type": "object",
