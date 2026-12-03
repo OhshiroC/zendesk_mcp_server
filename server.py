@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import ssl
+import struct
 import base64
 import difflib
 import hashlib
@@ -743,6 +744,24 @@ def zd_upload(filename: str, data: bytes, content_type: str) -> dict:
     return zd_request(url, "POST", raw=data, content_type=content_type, timeout=60).get("upload") or {}
 
 
+def zd_upload_article_attachment(article_id, filename: str, data: bytes, content_type: str) -> dict:
+    """ヘルプ記事に本文埋め込み用 (inline) の添付ファイルをアップロードし、article_attachment を返す。
+    添付ファイルの公開範囲は記事と同じ (下書きの間はログインした人だけが見られる)。"""
+    boundary = "----zendesk-mcp-" + secrets.token_hex(16)
+    safe_name = re.sub(r'["\\\r\n]', "_", filename)
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="inline"\r\n\r\n'
+        "true\r\n"
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+        f"Content-Type: {content_type}\r\n\r\n"
+    ).encode() + data + f"\r\n--{boundary}--\r\n".encode()
+    url = f"{ZENDESK_BASE}/help_center/articles/{int(article_id)}/attachments.json"
+    return zd_request(url, "POST", raw=body, content_type=f"multipart/form-data; boundary={boundary}",
+                      timeout=60).get("article_attachment") or {}
+
+
 def zd_get_all(path: str, result_key: str, params: dict | None = None,
                max_total: int = 200) -> tuple[list, int | None]:
     PAGE_SIZE = 100
@@ -974,9 +993,12 @@ TOOLS = [
             "画像の大きさを指定したいとき（例: アプリのアイコンを文中に 16px で入れる）は html にし、"
             "<img src=\"...\" alt=\"...\" width=\"16\" height=\"16\"> のように width と height の両方を付ける"
             "（height だけだと Zendesk の画面では元の大きさで表示される）。"
-            "設定の「アイコン画像のフォルダ」にある PNG は、html の本文に {{icon:ファイル名.png|代替テキスト}} と書くと、"
-            "投稿時にアップロードして社内メモに添付し、その画像を 16px の <img> に置き換える"
-            "（代替テキストは省略可。markdown では使えない）"
+            "html の本文には画像タグを書ける（markdown では使えない）。投稿時に画像をアップロードして社内メモに添付し、<img> に置き換える。"
+            "{{icon:ファイル名.png|代替テキスト|大きさ}} は設定の「アイコン画像のフォルダ」の PNG、"
+            "{{image:/絶対パス/画像.png|代替テキスト|大きさ}} は手元の任意の画像（PNG・JPEG・GIF・WebP。スクリーンショットなど）。"
+            "大きさは width=数字 か height=数字（px）で、片方を書くともう片方は縦横比を保って決まる。"
+            "大きさを省略すると icon は 16px、image は元の大きさ。代替テキストと大きさは省略可"
+            "（例: {{icon:app-icon-chevron.png|＞}}、{{image:/Users/me/shot.png|設定画面|width=300}}）"
         ),
         "inputSchema": {
             "type": "object",
@@ -1019,7 +1041,7 @@ TOOLS = [
             "properties": {
                 "section_id": {"type": "integer", "description": "投稿先のセクションID（list_kb_sectionsで確認）"},
                 "title":      {"type": "string",  "description": "記事タイトル"},
-                "body":       {"type": "string",  "description": "記事本文（HTML形式）"},
+                "body":       {"type": "string",  "description": "記事本文（HTML形式）。本文の {{icon:ファイル名.png|代替テキスト|大きさ}}（設定の「アイコン画像のフォルダ」の PNG）と {{image:/絶対パス/画像.png|代替テキスト|大きさ}}（手元の任意の画像）は、記事に添付して <img> に置き換える。大きさは width=数字 か height=数字（px。片方からもう片方は縦横比で決まる）。省略すると icon は 18px、image は元の大きさ"},
                 "locale":     {"type": "string",  "description": "言語コード（デフォルト: ja）", "default": "ja"},
             },
             "required": ["section_id", "title", "body"],
@@ -1033,7 +1055,7 @@ TOOLS = [
             "properties": {
                 "article_id": {"type": "integer", "description": "更新対象の記事ID"},
                 "title":      {"type": "string",  "description": "新しいタイトル（省略時は変更なし）"},
-                "body":       {"type": "string",  "description": "新しい本文（HTML形式）（省略時は変更なし）"},
+                "body":       {"type": "string",  "description": "新しい本文（HTML形式）（省略時は変更なし）。本文の {{icon:ファイル名.png|代替テキスト|大きさ}}（設定の「アイコン画像のフォルダ」の PNG）と {{image:/絶対パス/画像.png|代替テキスト|大きさ}}（手元の任意の画像）は、記事に添付して <img> に置き換える。大きさは width=数字 か height=数字（px。片方からもう片方は縦横比で決まる）。省略すると icon は 18px、image は元の大きさ"},
                 "draft":      {"type": "boolean", "description": "Trueで下書きに戻す、Falseで公開（省略時は変更なし）。公開は「社内メモ投稿・記事公開を許可」がオンのときだけ可能"},
                 "locale":     {"type": "string",  "description": "言語コード（デフォルト: ja）", "default": "ja"},
             },
@@ -1879,7 +1901,13 @@ def tool_create_kb_article(args: dict) -> str:
     title      = args["title"]
     body       = args["body"]
     locale     = args.get("locale", "ja")
-    payload    = {"article": {"title": title, "body": body, "locale": locale, "draft": True}}
+    try:
+        icons = _load_icons(body, "記事")
+    except ValueError as e:
+        return f"{e} 記事は作成していません。"
+    # 画像は記事に添付するので、先に画像タグを外した本文で下書きを作り、添付してから本文を差し替える
+    first_body = _IMG_TAG_RE.sub("", body) if icons else body
+    payload    = {"article": {"title": title, "body": first_body, "locale": locale, "draft": True}}
     data       = zd_post(f"/help_center/sections/{section_id}/articles.json", payload)
     article    = data.get("article", {})
     lines = [
@@ -1891,6 +1919,17 @@ def tool_create_kb_article(args: dict) -> str:
         f"作成日  : {article.get('created_at', '')[:10]}",
         "ステータス: 下書き（draft）",
     ]
+    if icons:
+        try:
+            if not article.get("id"):
+                raise RuntimeError("作成した記事の ID が取得できませんでした")
+            new_body = _embed_kb_icons(article["id"], body, icons)
+            zd_put(f"/help_center/articles/{article['id']}/translations/{locale}.json",
+                   {"translation": {"body": new_body}})
+            lines.append(f"添付した画像: {len(icons)} 個（{', '.join(i['filename'] for i in icons.values())}）")
+        except Exception as e:
+            lines.append(f"⚠️ 画像を入れられませんでした（{e}）。"
+                         "記事は画像タグ ({{icon:...}} / {{image:...}}) を外した本文のまま下書きになっています。")
     return "\n".join(lines)
 
 
@@ -1898,9 +1937,14 @@ def tool_update_kb_article(args: dict) -> str:
     article_id = args["article_id"]
     locale     = args.get("locale", "ja")
     payload    = {}
+    icons: dict = {}
     if "title" in args:
         payload["title"] = args["title"]
     if "body" in args:
+        try:
+            icons = _load_icons(args["body"], "記事")
+        except ValueError as e:
+            return f"{e} 記事は更新していません。"
         payload["body"] = args["body"]
     if "draft" in args:
         if args["draft"] is False and not ENABLE_SENSITIVE_WRITES:
@@ -1911,6 +1955,11 @@ def tool_update_kb_article(args: dict) -> str:
         payload["draft"] = args["draft"]
     if not payload:
         return "更新内容が指定されていません。title / body / draft のいずれかを指定してください。"
+    if icons:
+        try:
+            payload["body"] = _embed_kb_icons(article_id, payload["body"], icons)
+        except Exception as e:
+            return f"画像を記事に添付できませんでした（{e}）。記事は更新していません。"
     data    = zd_put(f"/help_center/articles/{article_id}/translations/{locale}.json", {"translation": payload})
     article = data.get("translation", {})
     draft_status = "下書き（draft）" if article.get("draft") else "公開済み"
@@ -1922,6 +1971,8 @@ def tool_update_kb_article(args: dict) -> str:
         f"更新日  : {article.get('updated_at', '')[:10]}",
         f"ステータス: {draft_status}",
     ]
+    if icons:
+        lines.append(f"添付した画像: {len(icons)} 個（{', '.join(i['filename'] for i in icons.values())}）")
     return "\n".join(lines)
 
 
@@ -1937,14 +1988,23 @@ def tool_update_kb_article(args: dict) -> str:
 # いずれの場合も、監査ログ上の更新者 (updater) はログイン中の本人として残る。
 ZENDESK_NOTE_AUTHOR_ID = (os.environ.get("ZENDESK_NOTE_AUTHOR_ID") or "").strip()
 
-# 本文の {{icon:...}} で使うアイコン画像のフォルダ。未設定なら {{icon:...}} は使えない。
+# 本文の {{icon:...}} で使うアイコン画像のフォルダ。未設定なら {{icon:...}} は使えない ({{image:...}} は使える)。
 ZENDESK_ICON_DIR = (os.environ.get("ZENDESK_ICON_DIR") or "").strip()
 
-_ICON_RE = re.compile(r"\{\{icon:([^|{}]*)(?:\|([^{}]*))?\}\}")
+# 本文の画像タグ。
+#   {{icon:ファイル名.png|代替テキスト|大きさ}}   アイコン画像のフォルダ (ZENDESK_ICON_DIR) の PNG
+#   {{image:/絶対パス/画像.png|代替テキスト|大きさ}}  手元の任意の画像 (PNG / JPEG / GIF / WebP)
+# 大きさは width=数字 か height=数字 (px)。片方を書くともう片方は縦横比を保って決まる。
+# 省略すると、icon は社内メモ 16px・記事 18px、image は元の大きさのまま。
+_IMG_TAG_RE = re.compile(r"\{\{(icon|image):([^|{}]*)(?:\|([^|{}]*))?(?:\|([^|{}]*))?\}\}")
+_IMG_SIZE_RE = re.compile(r"(width|height)\s*=\s*(\d{1,4})")
+_IMG_MAX_PX = 4000
 _ICON_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.png")
 _ICON_MAX_BYTES = 1024 * 1024
-_ICON_MAX_COUNT = 20
-_ICON_SIZE_PX = 16
+_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+_ICON_MAX_COUNT = 20    # 1 件の社内メモ・記事に入れられる画像の種類
+_ICON_SIZE_PX = 16      # 社内メモの icon の既定の大きさ
+_KB_ICON_SIZE_PX = 18   # 記事の icon の既定の大きさ
 
 _AGENT_ROLES = ("agent", "admin")
 _NOTE_AUTHOR_CACHE: dict[int, str] = {}  # user_id -> 表示名 (検証済みのもの)
@@ -1996,34 +2056,170 @@ def _read_icon(name: str) -> bytes:
     return data
 
 
-def _embed_icons(body: str) -> tuple[str, list[str], list[str]]:
-    """本文の {{icon:...}} をアップロードした画像の <img> に置き換える。
-    (置き換えた本文, アップロードの token 一覧, 添付したファイル名一覧) を返す。
-    1 つでも読めないアイコンがあれば、何もアップロードせずに ValueError を出す。"""
-    names = list(dict.fromkeys(m.group(1).strip() for m in _ICON_RE.finditer(body)))
-    if not names:
-        return body, [], []
-    if not ZENDESK_ICON_DIR:
+def _image_type(data: bytes) -> str | None:
+    """先頭のバイト列から画像の種類 (Content-Type) を返す。画像でなければ None。"""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _image_dims(data: bytes, ctype: str) -> tuple[int, int] | None:
+    """画像の (幅, 高さ) をヘッダーから読む。読めなければ None。"""
+    try:
+        if ctype == "image/png":
+            w, h = struct.unpack(">II", data[16:24])
+        elif ctype == "image/gif":
+            w, h = struct.unpack("<HH", data[6:10])
+        elif ctype == "image/webp":
+            chunk = data[12:16]
+            if chunk == b"VP8X":
+                w = 1 + int.from_bytes(data[24:27], "little")
+                h = 1 + int.from_bytes(data[27:30], "little")
+            elif chunk == b"VP8 ":
+                w = int.from_bytes(data[26:28], "little") & 0x3FFF
+                h = int.from_bytes(data[28:30], "little") & 0x3FFF
+            elif chunk == b"VP8L":
+                bits = int.from_bytes(data[21:25], "little")
+                w, h = (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+            else:
+                return None
+        elif ctype == "image/jpeg":
+            i, w, h = 2, 0, 0
+            while i + 9 < len(data):
+                if data[i] != 0xFF:
+                    i += 1
+                    continue
+                marker = data[i + 1]
+                if marker in (0xD8, 0x01, 0xFF) or 0xD0 <= marker <= 0xD7:
+                    i += 1 if marker == 0xFF else 2
+                    continue
+                if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                    h, w = struct.unpack(">HH", data[i + 5:i + 9])
+                    break
+                i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
+        else:
+            return None
+    except (struct.error, IndexError):
+        return None
+    return (w, h) if w > 0 and h > 0 else None
+
+
+def _read_image(src: str) -> tuple[str, bytes, str]:
+    """{{image:...}} の画像を読み、(ファイル名, 中身, Content-Type) を返す。画像以外は読まない。"""
+    path = os.path.expanduser(src)
+    if not os.path.isabs(path):
+        raise ValueError(f"画像のパスは絶対パスで書いてください: {src!r}")
+    path = os.path.realpath(path)
+    if not os.path.isfile(path):
+        raise ValueError(f"画像が見つかりません: {src}")
+    if os.path.getsize(path) > _IMAGE_MAX_BYTES:
+        raise ValueError(f"画像のファイルが大きすぎます（10MB まで）: {src}")
+    with open(path, "rb") as f:
+        data = f.read()
+    ctype = _image_type(data)
+    if not ctype:
+        raise ValueError(f"画像ではありません（PNG・JPEG・GIF・WebP のみ）: {src}")
+    return os.path.basename(path), data, ctype
+
+
+def _parse_img_size(spec: str | None) -> tuple[str, int] | None:
+    spec = (spec or "").strip()
+    if not spec:
+        return None
+    m = _IMG_SIZE_RE.fullmatch(spec)
+    if not m or not 1 <= int(m.group(2)) <= _IMG_MAX_PX:
+        raise ValueError(f"画像の大きさの書き方が不正です: {spec!r}（width=数字 か height=数字。1〜{_IMG_MAX_PX} px）")
+    return m.group(1), int(m.group(2))
+
+
+def _load_icons(body: str, where: str) -> dict[tuple[str, str], dict]:
+    """本文の {{icon:...}} / {{image:...}} が指す画像をすべて読む。
+    {(種類, 指定): {"filename", "data", "ctype", "dims"}} を返す。
+    1 つでも読めない画像や書き方の誤りがあれば ValueError を出す (何もアップロードしないうちに止めるため)。"""
+    tags = list(_IMG_TAG_RE.finditer(body))
+    if not tags:
+        return {}
+    for m in tags:
+        _parse_img_size(m.group(4))
+    keys = list(dict.fromkeys((m.group(1), m.group(2).strip()) for m in tags))
+    if any(kind == "icon" for kind, _ in keys) and not ZENDESK_ICON_DIR:
         raise ValueError("本文に {{icon:...}} がありますが、拡張機能の設定「アイコン画像のフォルダ」が空です。")
-    if len(names) > _ICON_MAX_COUNT:
-        raise ValueError(f"1 件の社内メモに入れられるアイコンは {_ICON_MAX_COUNT} 種類までです（{len(names)} 種類）。")
-    files = {name: _read_icon(name) for name in names}
+    if len(keys) > _ICON_MAX_COUNT:
+        raise ValueError(f"1 件の{where}に入れられる画像は {_ICON_MAX_COUNT} 種類までです（{len(keys)} 種類）。")
+    items = {}
+    for kind, src in keys:
+        if kind == "icon":
+            filename, data, ctype = src, _read_icon(src), "image/png"
+        else:
+            filename, data, ctype = _read_image(src)
+        items[(kind, src)] = {"filename": filename, "data": data, "ctype": ctype, "dims": _image_dims(data, ctype)}
+    return items
+
+
+def _size_attrs(size: tuple[str, int] | None, dims: tuple[int, int] | None, default_px: int | None) -> str:
+    """<img> の width / height 属性。片方だけ指定されたら、もう片方は縦横比から決める
+    (Zendesk の画面は height だけだと元の大きさで表示するため、分かる限り両方付ける)。"""
+    if size is None:
+        if default_px is None:
+            return ""
+        if not dims:  # アイコンは正方形なので、大きさが読めなくても既定の大きさの正方形にする
+            return f' width="{default_px}" height="{default_px}"'
+        size = ("height", default_px)
+    side, n = size
+    if dims:
+        w, h = dims
+        if side == "width":
+            return f' width="{n}" height="{max(1, round(n * h / w))}"'
+        return f' width="{max(1, round(n * w / h))}" height="{n}"'
+    return f' {side}="{n}"'
+
+
+def _replace_icons(body: str, items: dict, urls: dict, icon_default_px: int) -> str:
+    """本文の画像タグを、urls の画像を指す <img> に置き換える。"""
+    def to_img(m: re.Match) -> str:
+        key = (m.group(1), m.group(2).strip())
+        alt = (m.group(3) or "").strip()
+        default_px = icon_default_px if key[0] == "icon" else None
+        attrs = _size_attrs(_parse_img_size(m.group(4)), items[key]["dims"], default_px)
+        return f'<img src="{html.escape(urls[key], quote=True)}" alt="{html.escape(alt, quote=True)}"{attrs}>'
+
+    return _IMG_TAG_RE.sub(to_img, body)
+
+
+def _embed_icons(body: str) -> tuple[str, list[str], list[str]]:
+    """社内メモの本文の画像タグを、アップロードした画像の <img> に置き換える。
+    (置き換えた本文, アップロードの token 一覧, 添付したファイル名一覧) を返す。
+    1 つでも読めない画像があれば、何もアップロードせずに ValueError を出す。"""
+    items = _load_icons(body, "社内メモ")
+    if not items:
+        return body, [], []
     urls, tokens = {}, []
-    for name, data in files.items():
-        upload = zd_upload(name, data, "image/png")
+    for key, item in items.items():
+        upload = zd_upload(item["filename"], item["data"], item["ctype"])
         url = (upload.get("attachment") or {}).get("content_url")
         if not upload.get("token") or not url:
-            raise RuntimeError(f"アイコンのアップロード結果が想定と違います: {name}")
-        urls[name] = url
+            raise RuntimeError(f"画像のアップロード結果が想定と違います: {item['filename']}")
+        urls[key] = url
         tokens.append(upload["token"])
+    return _replace_icons(body, items, urls, _ICON_SIZE_PX), tokens, [i["filename"] for i in items.values()]
 
-    def to_img(m: re.Match) -> str:
-        name = m.group(1).strip()
-        alt = (m.group(2) or "").strip()
-        return (f'<img src="{html.escape(urls[name], quote=True)}" alt="{html.escape(alt, quote=True)}" '
-                f'width="{_ICON_SIZE_PX}" height="{_ICON_SIZE_PX}">')
 
-    return _ICON_RE.sub(to_img, body), tokens, list(files)
+def _embed_kb_icons(article_id, body: str, items: dict) -> str:
+    """記事の本文の画像タグを、記事に添付した画像の <img> に置き換える。"""
+    urls = {}
+    for key, item in items.items():
+        attachment = zd_upload_article_attachment(article_id, item["filename"], item["data"], item["ctype"])
+        url = attachment.get("content_url")
+        if not url:
+            raise RuntimeError(f"画像のアップロード結果が想定と違います: {item['filename']}")
+        urls[key] = url
+    return _replace_icons(body, items, urls, _KB_ICON_SIZE_PX)
 
 
 def tool_add_internal_note(args: dict) -> str:
@@ -2047,8 +2243,8 @@ def tool_add_internal_note(args: dict) -> str:
         elif not is_html and not body.lstrip().startswith(DRAFT_MARKER):
             body = f"{DRAFT_MARKER}\n{body}"
 
-    if not is_html and _ICON_RE.search(body):
-        return "{{icon:...}} は format=\"html\" のときだけ使えます。"
+    if not is_html and _IMG_TAG_RE.search(body):
+        return "{{icon:...}} / {{image:...}} は format=\"html\" のときだけ使えます。"
     try:
         body, upload_tokens, icon_names = _embed_icons(body) if is_html else (body, [], [])
     except ValueError as e:
@@ -2093,7 +2289,7 @@ def tool_add_internal_note(args: dict) -> str:
         f"形式: {'HTML' if is_html else 'Markdown'}",
     ]
     if icon_names:
-        lines.append(f"添付したアイコン: {len(icon_names)} 個（{', '.join(icon_names)}）")
+        lines.append(f"添付した画像: {len(icon_names)} 個（{', '.join(icon_names)}）")
     if tag_warning:
         lines.append(tag_warning)
     if author_id is not None and note.get("author_id") != author_id:
