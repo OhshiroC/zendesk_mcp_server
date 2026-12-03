@@ -1,5 +1,9 @@
 # Changelog
 
+## [v2.3.1](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.3.0...v2.3.1) - 2026-12-03
+
+- feat: 記事にも画像を入れられるようにし、画像ごとに大きさを指定できるようにする by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/22
+
 ## [v2.3.0](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.2.0...v2.3.0) - 2026-12-03
 
 - feat: 社内メモの本文にアイコン画像をアップロードして入れられるようにする by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/20
