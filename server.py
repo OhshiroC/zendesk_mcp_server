@@ -845,6 +845,7 @@ TOOLS = [
                                           "description": "この項目の変更だけを表示する（例: ['status', 'タグ', '製品名']）。標準フィールド名（status / assignee_id / group_id / tags 等）・その日本語名・カスタムフィールドの表示名または ID"},
                 "include_comments":      {"type": "boolean", "description": "コメントの追加も表示する（デフォルト false）", "default": False},
                 "include_notifications": {"type": "boolean", "description": "トリガー等による通知メールの送信も表示する（デフォルト false）", "default": False},
+                "include_minor_events":  {"type": "boolean", "description": "ヘルプ記事のリンク・回答ボット・満足度アンケートの送信などの細かいイベントも表示する（デフォルト false）", "default": False},
                 "max_body_chars":        {"type": "integer", "description": "include_comments 時のコメント1件あたりの最大文字数（デフォルト300）。0で全文", "default": 300},
                 "max_audits":            {"type": "integer", "description": "取得する audit の上限（デフォルト500）", "default": 500},
             },
@@ -1122,9 +1123,9 @@ def zd_search_export(query: str, max_total: int = 10000) -> tuple[list, int | No
     return items, None
 
 
-def _remaining_msg(remaining: int | None, name: str = "件") -> str:
+def _remaining_msg(remaining: int | None, name: str = "件", param: str = "max_total") -> str:
     if remaining:
-        return f"\n\n⚠️ 上限に達しました。まだ約{remaining}{name}あります。続けて取得しますか？（max_total を増やして再実行してください）"
+        return f"\n\n⚠️ 上限に達しました。まだ約{remaining}{name}あります。続けて取得しますか？（{param} を増やして再実行してください）"
     return ""
 
 
@@ -1606,10 +1607,49 @@ _AUDIT_FIELD_LABELS = {
     "problem_id": "問題チケット", "satisfaction_score": "満足度", "is_public": "公開",
     "custom_status_id": "カスタムステータス",
 }
-# 値をそのまま出さない (氏名などが入りうる) 自由記述の標準フィールド
-_AUDIT_FREE_TEXT_FIELDS = {"subject", "description"}
+# 値をそのまま出してよい標準フィールド (決まった値・ID・日時だけが入る)。
+# これ以外の標準フィールド (件名・満足度コメントなど) は自由記述とみなし、名前や住所を伏せる。
+_AUDIT_STRUCTURED_FIELDS = {
+    "status", "priority", "type", "tags", "due_at", "problem_id", "satisfaction_score",
+    "is_public", "organization_id", "brand_id", "ticket_form_id", "custom_status_id",
+    "group_id", "assignee_id", "requester_id", "submitter_id",
+}
+
+# 経路 (via.channel) の表示名
+_AUDIT_CHANNEL_LABELS = {
+    "web": "Web", "email": "メール", "api": "API", "rule": "ルール", "mobile": "モバイル",
+    "chat": "チャット", "native_messaging": "メッセージング", "voice": "電話",
+    "web_widget": "Web ウィジェット", "mobile_sdk": "モバイル SDK", "help_center": "ヘルプセンター",
+    "closed_ticket": "解決済みチケットから", "merge": "統合", "side_conversation": "サイドカンバセーション",
+    "system": "システム", "answer_bot": "回答ボット", "sms": "SMS", "any_channel": "外部チャネル",
+}
+
+# 既定では出さない細かいイベント (include_minor_events で出す)。値は表示名。
+_AUDIT_MINOR_EVENTS = {
+    "KnowledgeLinked":         "ヘルプ記事をリンク",
+    "KnowledgeCaptured":       "ヘルプ記事を作成",
+    "KnowledgeFlagged":        "ヘルプ記事にフラグ",
+    "KnowledgeLinkAccepted":   "ヘルプ記事のリンクを承認",
+    "KnowledgeLinkRejected":   "ヘルプ記事のリンクを却下",
+    "AnswerBotNotification":   "回答ボットの通知",
+    "AutomaticAnswerSend":     "回答ボットが記事を提案",
+    "AutomaticAnswerViewed":   "回答ボットの提案記事が閲覧された",
+    "AutomaticAnswerSolve":    "回答ボットの提案で解決",
+    "AutomaticAnswerReject":   "回答ボットの提案が却下された",
+    "SurveyOffered":           "満足度アンケートを送信",
+    "SurveyResponseSubmitted": "満足度アンケートに回答",
+    "ChatStartedEvent":        "チャット開始",
+    "ChatEndedEvent":          "チャット終了",
+}
+
+# 常に出すイベントの表示名 (Create / Change / Comment などは個別に整形する)
+_AUDIT_EVENT_LABELS = {
+    "Tweet": "ツイート", "FacebookEvent": "Facebook", "Push": "外部への送信",
+    "External": "外部ターゲットへの送信", "LogMeInTranscript": "LogMeIn の記録",
+}
 
 _GROUP_NAMES: dict[int, str] | None = None
+_AUDIT_NAME_CACHE: dict[str, dict[int, str]] = {}
 
 
 def _group_names() -> dict[int, str]:
@@ -1622,6 +1662,27 @@ def _group_names() -> dict[int, str]:
             return {}
         _GROUP_NAMES = {g["id"]: g.get("name", "") for g in groups}
     return _GROUP_NAMES
+
+
+# field_name -> (API のパス, 結果のキー, 表示名のキー)
+_AUDIT_NAMED_FIELDS = {
+    "custom_status_id": ("/custom_statuses.json", "custom_statuses", "agent_label"),
+    "brand_id":         ("/brands.json",          "brands",          "name"),
+    "ticket_form_id":   ("/ticket_forms.json",    "ticket_forms",    "name"),
+}
+
+
+def _audit_names(field: str) -> dict[int, str]:
+    """カスタムステータス・ブランド・チケットフォームの id -> 名前。初回のみ取得してキャッシュ。
+    取得に失敗したら空 dict を返し、キャッシュはしない (ID のまま表示する)。"""
+    if field not in _AUDIT_NAME_CACHE:
+        path, key, label = _AUDIT_NAMED_FIELDS[field]
+        try:
+            data = zd_get(path)  # どれも件数が少なく、ページングされない
+        except Exception:
+            return {}
+        _AUDIT_NAME_CACHE[field] = {x["id"]: x.get(label) or x.get("name") or "" for x in data.get(key, [])}
+    return _AUDIT_NAME_CACHE[field]
 
 
 def _users_brief(user_ids) -> dict[int, dict]:
@@ -1670,11 +1731,7 @@ def _audit_via(audit: dict) -> str:
             "sla_target_change": "SLA"}.get(rel)
     if rule:
         return f"{rule}「{title}」" if title else rule
-    labels = {"web": "Web", "email": "メール", "api": "API", "rule": "ルール", "mobile": "モバイル",
-              "chat": "チャット", "native_messaging": "メッセージング", "voice": "電話",
-              "web_widget": "Web ウィジェット", "mobile_sdk": "モバイル SDK", "help_center": "ヘルプセンター",
-              "closed_ticket": "解決済みチケットから", "merge": "統合", "side_conversation": "サイドカンバセーション"}
-    return labels.get(channel, channel)
+    return _AUDIT_CHANNEL_LABELS.get(channel, channel)
 
 
 def _audit_field_label(name: str) -> str:
@@ -1695,13 +1752,16 @@ def _as_list(value) -> list:
 def _audit_value(name: str, value, ctx: dict) -> str:
     if value is None or value == "" or value == []:
         return "（空）"
-    if name in _AUDIT_FREE_TEXT_FIELDS:
-        return mask_free_text(str(value))
     if name in ("assignee_id", "requester_id", "submitter_id"):
         return _audit_user_label(value, ctx["requester_id"], ctx["users"], ctx["claude_id"])
     if name == "group_id":
         try:
             return _group_names().get(int(value)) or f"#{value}"
+        except (TypeError, ValueError):
+            return str(value)
+    if name in _AUDIT_NAMED_FIELDS:
+        try:
+            return _audit_names(name).get(int(value)) or str(value)
         except (TypeError, ValueError):
             return str(value)
     if name.isdigit():
@@ -1712,8 +1772,12 @@ def _audit_value(name: str, value, ctx: dict) -> str:
         shown = _option_name(fid, value)
         return _mask_ticket_field(title, _TICKET_FIELD_TYPES.get(fid, ""), shown)
     if isinstance(value, list):
-        return ", ".join(str(v) for v in value)
-    return str(value)
+        text = ", ".join(str(v) for v in value)
+    else:
+        text = str(value)
+    if name in _AUDIT_STRUCTURED_FIELDS:
+        return text
+    return mask_free_text(text)
 
 
 def _audit_field_matches(name: str, wanted: set[str]) -> bool:
@@ -1771,9 +1835,11 @@ def _format_audit_event(e: dict, ctx: dict) -> str | None:
         return f"- チケット共有: {e.get('action', '')}"
     if etype == "Error":
         return f"- エラー: {e.get('message', '')}"
-    if etype in ("ChatStartedEvent", "ChatEndedEvent", "Tweet", "FacebookEvent", "Push",
-                 "External", "LogMeInTranscript"):
-        return f"- {etype}"
+    if etype in _AUDIT_MINOR_EVENTS:
+        return f"- {_AUDIT_MINOR_EVENTS[etype]}" if ctx["include_minor_events"] else None
+    if etype in _AUDIT_EVENT_LABELS:
+        return f"- {_AUDIT_EVENT_LABELS[etype]}"
+    # 知らない種類は落とさず、種類名のまま出す
     return f"- {etype}" if etype else None
 
 
@@ -1810,6 +1876,7 @@ def tool_get_ticket_audits(args: dict) -> str:
         "limit":                 max(int(args.get("max_body_chars", 300) or 0), 0),
         "include_comments":      bool(args.get("include_comments", False)),
         "include_notifications": bool(args.get("include_notifications", False)),
+        "include_minor_events":  bool(args.get("include_minor_events", False)),
         "fields":                _resolve_audit_fields(args.get("fields")),
     }
     max_audits = min(max(int(args.get("max_audits", 500) or 500), 1), 5000)
@@ -1845,7 +1912,7 @@ def tool_get_ticket_audits(args: dict) -> str:
         lines.append("対象フィールド: " + ", ".join(_audit_field_label(f) for f in sorted(ctx["fields"])))
     if not sections:
         lines.append("\n条件に合う変更はありませんでした。")
-    return "\n".join(lines) + "\n\n" + "\n\n".join(sections) + _remaining_msg(remaining)
+    return "\n".join(lines) + "\n\n" + "\n\n".join(sections) + _remaining_msg(remaining, param="max_audits")
 
 
 def tool_list_tickets(args: dict) -> str:

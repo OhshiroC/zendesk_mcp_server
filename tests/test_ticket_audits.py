@@ -18,6 +18,10 @@ FIELDS = [{"id": 500, "title": "製品名", "type": "tagger",
            "custom_field_options": [{"name": "Model X", "value": "model_x"},
                                     {"name": "Model Y", "value": "model_y"}]}]
 GROUPS = [{"id": 7, "name": "サポートA"}]
+CUSTOM_STATUSES = [{"id": 101, "agent_label": "対応中", "status_category": "open"},
+                   {"id": 102, "agent_label": "返答待ち", "status_category": "pending"}]
+BRANDS = [{"id": 201, "name": "ブランドA"}]
+FORMS = [{"id": 301, "name": "お問い合わせフォーム"}]
 
 
 def _audit(i, author, events, ts="2026-12-01T01:00:00Z", via=None):
@@ -63,6 +67,12 @@ def _fake_zd(audits):
             return {"ticket_fields": FIELDS}
         if path == "/groups.json":
             return {"groups": GROUPS}
+        if path == "/custom_statuses.json":
+            return {"custom_statuses": CUSTOM_STATUSES}
+        if path == "/brands.json":
+            return {"brands": BRANDS}
+        if path == "/ticket_forms.json":
+            return {"ticket_forms": FORMS}
         raise AssertionError(path)
     return get
 
@@ -73,9 +83,11 @@ def _setup(monkeypatch):
     monkeypatch.setattr(server, "MASK_PII", False)
     server._TICKET_FIELD_TITLES = None
     server._GROUP_NAMES = None
+    server._AUDIT_NAME_CACHE.clear()
     yield
     server._TICKET_FIELD_TITLES = None
     server._GROUP_NAMES = None
+    server._AUDIT_NAME_CACHE.clear()
 
 
 def test_formats_changes_with_names_and_via(monkeypatch):
@@ -151,3 +163,67 @@ def test_paginates_over_100_audits(monkeypatch):
 def test_registered_as_tool():
     assert "get_ticket_audits" in server.TOOL_HANDLERS
     assert any(t["name"] == "get_ticket_audits" for t in server._visible_tools())
+
+
+def test_resolves_custom_status_brand_and_form_names(monkeypatch):
+    audits = [_audit(1, REQ, [
+        {"type": "Create", "field_name": "brand_id", "value": 201},
+        {"type": "Create", "field_name": "ticket_form_id", "value": 301},
+        {"type": "Create", "field_name": "custom_status_id", "value": 101},
+    ]), _audit(2, AGENT, [
+        {"type": "Change", "field_name": "custom_status_id", "value": 102, "previous_value": 101},
+        {"type": "Change", "field_name": "brand_id", "value": 999, "previous_value": 201},
+    ], via={"channel": "system", "source": {}})]
+    monkeypatch.setattr(server, "zd_get", _fake_zd(audits))
+    out = server.tool_get_ticket_audits({"ticket_id": 1})
+    assert "- ブランド: ブランドA（作成時）" in out
+    assert "- チケットフォーム: お問い合わせフォーム（作成時）" in out
+    assert "- カスタムステータス: 対応中（作成時）" in out
+    assert "- カスタムステータス: 対応中 → 返答待ち" in out
+    assert "- ブランド: ブランドA → 999" in out  # 定義に無い ID はそのまま
+    assert "経路: システム" in out
+
+
+def test_free_text_standard_fields_are_masked(monkeypatch):
+    audits = [_audit(1, -1, [
+        {"type": "Change", "field_name": "satisfaction_comment", "value": "担当の方に感謝します",
+         "previous_value": None},
+        {"type": "Change", "field_name": "subject", "value": "新しい件名", "previous_value": "古い件名"},
+        {"type": "Change", "field_name": "satisfaction_score", "value": "good", "previous_value": "offered"},
+    ])]
+    monkeypatch.setattr(server, "zd_get", _fake_zd(audits))
+    monkeypatch.setattr(server, "mask_free_text", lambda text: f"<masked:{len(text)}>")
+    out = server.tool_get_ticket_audits({"ticket_id": 1})
+    assert "担当の方に感謝します" not in out
+    assert "- satisfaction_comment: （空） → <masked:10>" in out
+    assert "- 件名: <masked:4> → <masked:5>" in out
+    assert "- 満足度: offered → good" in out  # 決まった値は伏せない
+
+
+def test_minor_events_hidden_by_default(monkeypatch):
+    audits = [_audit(1, AGENT, [
+        {"type": "KnowledgeLinked"},
+        {"type": "AutomaticAnswerSend"},
+    ]), _audit(2, AGENT, [
+        {"type": "SurveyOffered"},
+        {"type": "SomethingNew"},
+    ])]
+    monkeypatch.setattr(server, "zd_get", _fake_zd(audits))
+    out = server.tool_get_ticket_audits({"ticket_id": 1})
+    assert "表示: 1 件" in out
+    assert "KnowledgeLinked" not in out and "ヘルプ記事をリンク" not in out
+    assert "- SomethingNew" in out  # 知らない種類は落とさない
+
+    out = server.tool_get_ticket_audits({"ticket_id": 1, "include_minor_events": True})
+    assert "- ヘルプ記事をリンク" in out
+    assert "- 回答ボットが記事を提案" in out
+    assert "- 満足度アンケートを送信" in out
+    assert "KnowledgeLinked" not in out
+
+
+def test_remaining_message_names_max_audits(monkeypatch):
+    audits = [_audit(i, AGENT, [{"type": "Change", "field_name": "priority",
+                                 "value": "high", "previous_value": "normal"}]) for i in range(5)]
+    monkeypatch.setattr(server, "zd_get", _fake_zd(audits))
+    out = server.tool_get_ticket_audits({"ticket_id": 1, "max_audits": 2})
+    assert "max_audits を増やして" in out
