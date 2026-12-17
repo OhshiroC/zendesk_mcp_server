@@ -32,7 +32,7 @@ import urllib.error
 import urllib.request
 import urllib.parse
 import webbrowser
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # ── SSL コンテキスト ──────────────────────────────────────
 # python.org 版の macOS Python や uv 管理の Python は OpenSSL の CA ストアが空のことがあり、
@@ -831,6 +831,27 @@ TOOLS = [
         },
     },
     {
+        "name": "get_ticket_audits",
+        "description": (
+            "チケットの変更履歴（audit）を取得する。いつ・誰が（エージェント/顧客/システム/トリガー等）・"
+            "どの経路で、ステータス・担当者・グループ・タグ・カスタムフィールド等をどう変えたかを時系列で表示する。"
+            "fields で特定フィールドの変更だけに絞れる。コメント本文は get_ticket で見るため既定では出さない"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticket_id":             {"type": "integer", "description": "ZendeskチケットID"},
+                "fields":                {"type": "array", "items": {"type": "string"},
+                                          "description": "この項目の変更だけを表示する（例: ['status', 'タグ', '製品名']）。標準フィールド名（status / assignee_id / group_id / tags 等）・その日本語名・カスタムフィールドの表示名または ID"},
+                "include_comments":      {"type": "boolean", "description": "コメントの追加も表示する（デフォルト false）", "default": False},
+                "include_notifications": {"type": "boolean", "description": "トリガー等による通知メールの送信も表示する（デフォルト false）", "default": False},
+                "max_body_chars":        {"type": "integer", "description": "include_comments 時のコメント1件あたりの最大文字数（デフォルト300）。0で全文", "default": 300},
+                "max_audits":            {"type": "integer", "description": "取得する audit の上限（デフォルト500）", "default": 500},
+            },
+            "required": ["ticket_id"],
+        },
+    },
+    {
         "name": "list_tickets",
         "description": "最近のチケット一覧を取得する（傾向分析向け）。タグ・日付・カスタムフィールドの値で絞り込める。custom_fields を指定すると各チケットのカスタムフィールドの値も一覧に出す",
         "inputSchema": {
@@ -1572,6 +1593,261 @@ def tool_compare_draft_replies(args: dict) -> str:
     return "\n".join(summary) + "\n\n" + "\n\n".join(sections) + _remaining_msg(remaining)
 
 
+# ── チケットの変更履歴 (audit) ────────────────────────────
+
+_JST = timezone(timedelta(hours=9))
+
+# 標準フィールドの表示名
+_AUDIT_FIELD_LABELS = {
+    "status": "ステータス", "priority": "優先度", "type": "チケットタイプ",
+    "assignee_id": "担当者", "group_id": "グループ", "subject": "件名", "tags": "タグ",
+    "requester_id": "依頼者", "submitter_id": "送信者", "organization_id": "組織",
+    "brand_id": "ブランド", "ticket_form_id": "チケットフォーム", "due_at": "期限",
+    "problem_id": "問題チケット", "satisfaction_score": "満足度", "is_public": "公開",
+    "custom_status_id": "カスタムステータス",
+}
+# 値をそのまま出さない (氏名などが入りうる) 自由記述の標準フィールド
+_AUDIT_FREE_TEXT_FIELDS = {"subject", "description"}
+
+_GROUP_NAMES: dict[int, str] | None = None
+
+
+def _group_names() -> dict[int, str]:
+    """グループ id -> 名前。初回のみ取得してキャッシュ。失敗したら空 dict (キャッシュしない)。"""
+    global _GROUP_NAMES
+    if _GROUP_NAMES is None:
+        try:
+            groups, _ = zd_get_all("/groups.json", "groups", max_total=10000)
+        except Exception:
+            return {}
+        _GROUP_NAMES = {g["id"]: g.get("name", "") for g in groups}
+    return _GROUP_NAMES
+
+
+def _users_brief(user_ids) -> dict[int, dict]:
+    """user_id -> {role, name}。取得に失敗したら空 dict。"""
+    ids = sorted({int(i) for i in user_ids if i not in (None, "", -1, "-1")})
+    users: dict[int, dict] = {}
+    try:
+        for i in range(0, len(ids), 100):
+            chunk = ",".join(str(x) for x in ids[i:i + 100])
+            for u in zd_get("/users/show_many.json", {"ids": chunk}).get("users", []):
+                users[u["id"]] = {"role": u.get("role", ""), "name": u.get("name", "")}
+    except Exception:
+        return {}
+    return users
+
+
+def _audit_user_label(uid, requester_id, users: dict, claude_id) -> str:
+    """変更した人の表示。エージェントは名前を出し、顧客・エンドユーザーは名前を出さない。"""
+    if uid in (None, ""):
+        return "なし"
+    try:
+        uid = int(uid)
+    except (TypeError, ValueError):
+        return str(uid)
+    if uid == -1:
+        return "システム"
+    if claude_id is not None and uid == claude_id:
+        return "Claude"
+    u = users.get(uid) or {}
+    if u.get("role") in _AGENT_ROLES:
+        return f"{u.get('name') or 'エージェント'} (#{uid})"
+    if uid == requester_id:
+        return "顧客"
+    if u.get("role") == "end-user":
+        return f"エンドユーザー (#{uid})"
+    return f"#{uid}"
+
+
+def _audit_via(audit: dict) -> str:
+    via = audit.get("via") or {}
+    channel = via.get("channel") or ""
+    src = via.get("source") or {}
+    rel = src.get("rel") or ""
+    title = (src.get("from") or {}).get("title") or ""
+    rule = {"trigger": "トリガー", "automation": "自動化", "macro_reference": "マクロ",
+            "sla_target_change": "SLA"}.get(rel)
+    if rule:
+        return f"{rule}「{title}」" if title else rule
+    labels = {"web": "Web", "email": "メール", "api": "API", "rule": "ルール", "mobile": "モバイル",
+              "chat": "チャット", "native_messaging": "メッセージング", "voice": "電話",
+              "web_widget": "Web ウィジェット", "mobile_sdk": "モバイル SDK", "help_center": "ヘルプセンター",
+              "closed_ticket": "解決済みチケットから", "merge": "統合", "side_conversation": "サイドカンバセーション"}
+    return labels.get(channel, channel)
+
+
+def _audit_field_label(name: str) -> str:
+    if name.isdigit():
+        title = _ticket_field_titles().get(int(name))
+        return title or f"カスタムフィールド {name}"
+    return _AUDIT_FIELD_LABELS.get(name, name)
+
+
+def _as_list(value) -> list:
+    if value is None or value == "":
+        return []
+    if isinstance(value, list):
+        return value
+    return str(value).split()
+
+
+def _audit_value(name: str, value, ctx: dict) -> str:
+    if value is None or value == "" or value == []:
+        return "（空）"
+    if name in _AUDIT_FREE_TEXT_FIELDS:
+        return mask_free_text(str(value))
+    if name in ("assignee_id", "requester_id", "submitter_id"):
+        return _audit_user_label(value, ctx["requester_id"], ctx["users"], ctx["claude_id"])
+    if name == "group_id":
+        try:
+            return _group_names().get(int(value)) or f"#{value}"
+        except (TypeError, ValueError):
+            return str(value)
+    if name.isdigit():
+        fid = int(name)
+        title = _ticket_field_titles().get(fid, "")
+        if isinstance(value, list):
+            return ", ".join(_option_name(fid, v) for v in value)
+        shown = _option_name(fid, value)
+        return _mask_ticket_field(title, _TICKET_FIELD_TYPES.get(fid, ""), shown)
+    if isinstance(value, list):
+        return ", ".join(str(v) for v in value)
+    return str(value)
+
+
+def _audit_field_matches(name: str, wanted: set[str]) -> bool:
+    return not wanted or name in wanted
+
+
+def _format_audit_event(e: dict, ctx: dict) -> str | None:
+    """1 件のイベントを 1 行にする。表示しないものは None。"""
+    etype  = e.get("type", "")
+    wanted = ctx["fields"]
+    if etype in ("Create", "Change"):
+        name = str(e.get("field_name", ""))
+        if not _audit_field_matches(name, wanted):
+            return None
+        label = _audit_field_label(name)
+        if name == "tags" or (name.isdigit() and isinstance(e.get("value"), list)):
+            new, old = _as_list(e.get("value")), _as_list(e.get("previous_value"))
+            if etype == "Create":
+                return f"- {label}: {', '.join(new) or '（空）'}（作成時）"
+            added   = [t for t in new if t not in old]
+            removed = [t for t in old if t not in new]
+            if name.isdigit():
+                fid = int(name)
+                added   = [_option_name(fid, v) for v in added]
+                removed = [_option_name(fid, v) for v in removed]
+            parts = ([f"+{t}" for t in added] + [f"-{t}" for t in removed]) or ["変更なし"]
+            return f"- {label}: {' '.join(parts)}"
+        new = _audit_value(name, e.get("value"), ctx)
+        if etype == "Create":
+            return f"- {label}: {new}（作成時）"
+        old = _audit_value(name, e.get("previous_value"), ctx)
+        return f"- {label}: {old} → {new}"
+    if wanted:
+        return None
+    if etype in ("Comment", "VoiceComment"):
+        if not ctx["include_comments"]:
+            return None
+        kind = "公開返信" if e.get("public") else "社内メモ"
+        body = mask_free_text(_truncate(e.get("body") or "", ctx["limit"]))
+        return f"- コメント（{kind}）:\n  " + body.replace("\n", "\n  ")
+    if etype == "AgentMacroReference":
+        return f"- マクロ適用: {e.get('macro_title') or e.get('macro_id')}"
+    if etype in ("Notification", "Email", "Cc", "NotificationWithCcs", "FollowerNotification",
+                 "OrganizationActivity"):
+        if not ctx["include_notifications"]:
+            return None
+        via = (e.get("via") or {}).get("source", {}).get("from", {}).get("title")
+        subj = mask_free_text(e.get("subject") or "")
+        return f"- 通知: {subj}" + (f"（{via}）" if via else "")
+    if etype == "SatisfactionRating":
+        return f"- 満足度評価: {e.get('score')}"
+    if etype in ("FollowerChange", "EmailCcChange"):
+        return f"- {'フォロワー' if etype == 'FollowerChange' else 'CC'}の変更"
+    if etype == "TicketSharingEvent":
+        return f"- チケット共有: {e.get('action', '')}"
+    if etype == "Error":
+        return f"- エラー: {e.get('message', '')}"
+    if etype in ("ChatStartedEvent", "ChatEndedEvent", "Tweet", "FacebookEvent", "Push",
+                 "External", "LogMeInTranscript"):
+        return f"- {etype}"
+    return f"- {etype}" if etype else None
+
+
+def _resolve_audit_fields(refs) -> set[str]:
+    """fields 引数 (標準フィールド名・その日本語表示名・カスタムフィールドの表示名/ID) を field_name の集合にする。"""
+    if not refs:
+        return set()
+    if isinstance(refs, str):
+        refs = [refs]
+    reverse = {v: k for k, v in _AUDIT_FIELD_LABELS.items()}
+    out: set[str] = set()
+    for r in refs:
+        r = str(r).strip()
+        if r in _AUDIT_FIELD_LABELS:
+            out.add(r)
+        elif r in reverse:
+            out.add(reverse[r])
+        else:
+            out.add(str(_resolve_ticket_field(r)))
+    return out
+
+
+def _fmt_jst(ts: str) -> str:
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return str(ts)
+    return dt.astimezone(_JST).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def tool_get_ticket_audits(args: dict) -> str:
+    tid = int(args["ticket_id"])
+    ctx = {
+        "limit":                 max(int(args.get("max_body_chars", 300) or 0), 0),
+        "include_comments":      bool(args.get("include_comments", False)),
+        "include_notifications": bool(args.get("include_notifications", False)),
+        "fields":                _resolve_audit_fields(args.get("fields")),
+    }
+    max_audits = min(max(int(args.get("max_audits", 500) or 500), 1), 5000)
+    t = zd_get(f"/tickets/{tid}.json")["ticket"]
+    audits, remaining = zd_get_all(f"/tickets/{tid}/audits.json", "audits", max_total=max_audits)
+    _ticket_field_titles()  # カスタムフィールドの表示名・選択肢を読み込む
+
+    uids = set()
+    for a in audits:
+        uids.add(a.get("author_id"))
+        for e in a.get("events", []):
+            if e.get("field_name") in ("assignee_id", "requester_id", "submitter_id"):
+                uids.update([e.get("value"), e.get("previous_value")])
+    ctx["requester_id"] = t.get("requester_id")
+    ctx["users"]        = _users_brief(u for u in uids if u not in (None, ""))
+    ctx["claude_id"]    = _claude_author_id()
+
+    sections = []
+    for a in audits:
+        rows = [r for r in (_format_audit_event(e, ctx) for e in a.get("events", [])) if r]
+        if not rows:
+            continue
+        who = _audit_user_label(a.get("author_id"), ctx["requester_id"], ctx["users"], ctx["claude_id"])
+        via = _audit_via(a)
+        head = f"[{_fmt_jst(a.get('created_at', ''))}] {who}" + (f" / 経路: {via}" if via else "")
+        sections.append(head + "\n" + "\n".join(rows))
+
+    lines = [
+        f"# チケット #{tid} の変更履歴（audit）: {mask_free_text(t.get('subject') or '')}",
+        f"audit: {len(audits)} 件 | 表示: {len(sections)} 件 | 時刻は日本時間",
+    ]
+    if ctx["fields"]:
+        lines.append("対象フィールド: " + ", ".join(_audit_field_label(f) for f in sorted(ctx["fields"])))
+    if not sections:
+        lines.append("\n条件に合う変更はありませんでした。")
+    return "\n".join(lines) + "\n\n" + "\n\n".join(sections) + _remaining_msg(remaining)
+
+
 def tool_list_tickets(args: dict) -> str:
     status    = args.get("status", "open")
     tags      = args.get("tags", [])
@@ -2311,6 +2587,7 @@ _MASK_EXEMPT_TOOLS = {
 TOOL_HANDLERS = {
     "search_tickets":     tool_search_tickets,
     "get_ticket":         tool_get_ticket,
+    "get_ticket_audits":  tool_get_ticket_audits,
     "list_tickets":       tool_list_tickets,
     "list_ticket_fields": tool_list_ticket_fields,
     "get_ticket_stats":   tool_get_ticket_stats,
