@@ -1,5 +1,9 @@
 # Changelog
 
+## [v2.5.1](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.5.0...v2.5.1) - 2026-12-17
+
+- fix: get_ticket_audits で満足度コメントなどの自由記述を伏せ、ID や英語の表示を名前・日本語にする by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/26
+
 ## [v2.5.0](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.4.0...v2.5.0) - 2026-12-17
 
 - feat: チケットの変更履歴 (audit) を取得する get_ticket_audits を追加する by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/24
