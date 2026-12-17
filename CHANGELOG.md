@@ -1,6 +1,6 @@
 # Changelog
 
-## [v2.4.1](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.4.0...v2.4.1) - 2026-12-17
+## [v2.5.0](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.4.0...v2.5.0) - 2026-12-17
 
 - feat: チケットの変更履歴 (audit) を取得する get_ticket_audits を追加する by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/24
 

@@ -1,8 +1,8 @@
 {
   "name": "zendesk-mcp-server",
   "displayName": "Zendesk MCP Server",
-  "version": "2.4.1",
-  "description": "Zendesk を Claude から直接操作する MCP サーバー（チケット・ナレッジベース・ユーザー・CSAT の18ツール）",
+  "version": "2.5.0",
+  "description": "Zendesk を Claude から直接操作する MCP サーバー（チケット・ナレッジベース・ユーザー・CSAT の19ツール）",
   "author": {
     "name": "OhshiroC"
   },
