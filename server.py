@@ -1768,6 +1768,24 @@ def _as_list(value) -> list:
     return str(value).split()
 
 
+def _audit_custom_value(fid: int, value) -> str:
+    """カスタムフィールドの値 1 つを表示名に戻し、マスク規則を適用する。"""
+    shown = _option_name(fid, value)
+    title = _ticket_field_titles().get(fid)
+    if title is None:
+        # 削除済みなどで定義が分からない。氏名・住所の欄だったかを判定できないので、自由記述として伏せる
+        return mask_free_text(shown)
+    return _mask_ticket_field(title, _TICKET_FIELD_TYPES.get(fid, ""), shown)
+
+
+def _audit_custom_list(fid: int, value) -> list:
+    """カスタムフィールドの値をリストにする。空白で分けるのは、値がタグの並びになる複数選択だけ
+    (自由記述を分けると、氏名や住所を検出できなくなる)。"""
+    if isinstance(value, list) or _TICKET_FIELD_TYPES.get(fid) == "multiselect":
+        return _as_list(value)
+    return [] if value is None or value == "" else [value]
+
+
 def _audit_value(name: str, value, ctx: dict) -> str:
     if value is None or value == "" or value == []:
         return "（空）"
@@ -1785,11 +1803,7 @@ def _audit_value(name: str, value, ctx: dict) -> str:
             return str(value)
     if name.isdigit():
         fid = int(name)
-        title = _ticket_field_titles().get(fid, "")
-        if isinstance(value, list):
-            return ", ".join(_option_name(fid, v) for v in value)
-        shown = _option_name(fid, value)
-        return _mask_ticket_field(title, _TICKET_FIELD_TYPES.get(fid, ""), shown)
+        return ", ".join(_audit_custom_value(fid, v) for v in _audit_custom_list(fid, value))
     if isinstance(value, list):
         text = ", ".join(str(v) for v in value)
     else:
@@ -1812,16 +1826,19 @@ def _format_audit_event(e: dict, ctx: dict) -> str | None:
         if not _audit_field_matches(name, wanted):
             return None
         label = _audit_field_label(name)
-        if name == "tags" or (name.isdigit() and isinstance(e.get("value"), list)):
-            new, old = _as_list(e.get("value")), _as_list(e.get("previous_value"))
+        fid = int(name) if name.isdigit() else None
+        if name == "tags" or (fid is not None and any(isinstance(e.get(k), list) for k in ("value", "previous_value"))):
+            if fid is None:
+                new, old = _as_list(e.get("value")), _as_list(e.get("previous_value"))
+                show = str
+            else:
+                new, old = _audit_custom_list(fid, e.get("value")), _audit_custom_list(fid, e.get("previous_value"))
+                show = lambda v: _audit_custom_value(fid, v)
             if etype == "Create":
-                return f"- {label}: {', '.join(new) or '（空）'}（作成時）"
-            added   = [t for t in new if t not in old]
-            removed = [t for t in old if t not in new]
-            if name.isdigit():
-                fid = int(name)
-                added   = [_option_name(fid, v) for v in added]
-                removed = [_option_name(fid, v) for v in removed]
+                return f"- {label}: {', '.join(show(v) for v in new) or '（空）'}（作成時）"
+            # 伏せた後では値の違いが分からなくなるので、差分は元の値で取ってから伏せる
+            added   = [show(v) for v in new if v not in old]
+            removed = [show(v) for v in old if v not in new]
             parts = ([f"+{t}" for t in added] + [f"-{t}" for t in removed]) or ["変更なし"]
             return f"- {label}: {' '.join(parts)}"
         new = _audit_value(name, e.get("value"), ctx)
@@ -1853,7 +1870,7 @@ def _format_audit_event(e: dict, ctx: dict) -> str | None:
     if etype == "TicketSharingEvent":
         return f"- チケット共有: {e.get('action', '')}"
     if etype == "Error":
-        return f"- エラー: {e.get('message', '')}"
+        return f"- エラー: {mask_free_text(e.get('message') or '')}"
     if etype in _AUDIT_MINOR_EVENTS:
         return f"- {_AUDIT_MINOR_EVENTS[etype]}" if ctx["include_minor_events"] else None
     if etype in _AUDIT_EVENT_LABELS:
