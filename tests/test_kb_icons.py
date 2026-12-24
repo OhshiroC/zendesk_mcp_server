@@ -5,7 +5,7 @@ What: 本文の画像タグが記事への添付 (inline) としてアップロ�
       もう片方は縦横比から決まること。読めない画像や書き方の誤りがあれば何も作成・更新・
       アップロードしないこと。新規作成では画像タグを外した本文で下書きを作ってから、
       添付した画像で本文を差し替えること。社内メモでも {{image:...}} と大きさの指定が効くこと。
-      Zendesk には接続せず zd_post / zd_put / zd_upload_article_attachment を差し替える。
+      Zendesk には接続せず zd_get / zd_post / zd_put / zd_upload_article_attachment を差し替える。
 """
 
 from unittest import mock
@@ -40,6 +40,8 @@ def attach(monkeypatch):
 def api(monkeypatch):
     post = mock.Mock(return_value={"article": {"id": 77, "title": "t", "section_id": 5, "html_url": "u", "created_at": "2026-12-03"}})
     put = mock.Mock(return_value={"translation": {"source_id": 77, "title": "t", "draft": True}})
+    # 設定 OFF での更新は、対象が下書きのときだけ通る (test_kb_update_guard.py 参照)
+    monkeypatch.setattr(server, "zd_get", mock.Mock(return_value={"translation": {"draft": True}}))
     monkeypatch.setattr(server, "zd_post", post)
     monkeypatch.setattr(server, "zd_put", put)
     return post, put
@@ -122,7 +124,7 @@ def test_update_unreadable_icon_refused(icon_dir, attach, api):
 
 
 def test_update_publish_refused_before_upload(icon_dir, attach, api, monkeypatch):
-    monkeypatch.setattr(server, "ENABLE_SENSITIVE_WRITES", False)
+    monkeypatch.setattr(server, "ENABLE_KB_PUBLISH", False)
     out = server.tool_update_kb_article({"article_id": 77, "body": "<p>{{icon:arrow.png}}</p>", "draft": False})
     assert "無効化" in out
     attach.assert_not_called()
