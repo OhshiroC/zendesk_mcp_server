@@ -227,3 +227,81 @@ def test_remaining_message_names_max_audits(monkeypatch):
     monkeypatch.setattr(server, "zd_get", _fake_zd(audits))
     out = server.tool_get_ticket_audits({"ticket_id": 1, "max_audits": 2})
     assert "max_audits を増やして" in out
+
+
+# ── マスク ON ─────────────────────────────────────────
+
+NAME, ADDRESS = "佐藤健一", "東京都港区架空1-2-3"
+MASK_FIELDS = FIELDS + [
+    {"id": 601, "title": "お名前", "type": "text"},
+    {"id": 602, "title": "設置先住所", "type": "text"},
+    {"id": 603, "title": "症状", "type": "textarea"},
+    {"id": 604, "title": "対応機器", "type": "multiselect",
+     "custom_field_options": [{"name": "照明", "value": "light"}, {"name": "エアコン", "value": "ac"}]},
+]
+
+
+@pytest.fixture
+def masked_audit(monkeypatch):
+    """マスク ON (NER なし) で、イベント 1 件の変更履歴を handle() 経由で返す。"""
+    monkeypatch.setattr(server, "MASK_PII", True)
+    monkeypatch.setattr(server, "ner_available", lambda: False)
+
+    def run(event, **args):
+        fake = _fake_zd([_audit(1, REQ, [event])])
+        monkeypatch.setattr(server, "zd_get", lambda path, params=None:
+                            {"ticket_fields": MASK_FIELDS} if path == "/ticket_fields.json" else fake(path, params))
+        res = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": "get_ticket_audits", "arguments": {"ticket_id": 1, **args}}})
+        return res["result"]["content"][0]["text"]
+    return run
+
+
+@pytest.mark.parametrize("field_id,secret,placeholder", [
+    ("601", NAME, "[NAME]"), ("602", ADDRESS, "[ADDRESS]"),
+    ("603", f"{NAME}です", "[NAME]"), ("999", NAME, "[REDACTED]"),  # 999 は定義に無い (削除済み) 欄
+])
+@pytest.mark.parametrize("wrap", [str, lambda v: [v]], ids=["text", "list"])
+@pytest.mark.parametrize("make", [
+    lambda f, v: {"type": "Create", "field_name": f, "value": v},
+    lambda f, v: {"type": "Change", "field_name": f, "value": v, "previous_value": None},
+    lambda f, v: {"type": "Change", "field_name": f, "value": None, "previous_value": v},
+], ids=["create", "added", "removed"])
+def test_custom_field_values_are_masked(masked_audit, field_id, secret, placeholder, wrap, make):
+    out = masked_audit(make(field_id, wrap(secret)))
+    assert NAME not in out and ADDRESS not in out
+    assert placeholder in out
+
+
+def test_unknown_field_does_not_pass_identifier_like_value(masked_audit):
+    # 定義が分からない欄では、英字だけの値も氏名かもしれないので出さない
+    out = masked_audit({"type": "Change", "field_name": "999", "value": "Kenichi", "previous_value": None})
+    assert "Kenichi" not in out
+
+
+def test_text_with_spaces_is_not_split_before_masking(masked_audit):
+    out = masked_audit({"type": "Change", "field_name": "603", "value": ["済"],
+                        "previous_value": "佐藤 健一です"})
+    assert "佐藤" not in out and "健一" not in out
+
+
+def test_error_message_is_masked(masked_audit):
+    out = masked_audit({"type": "Error", "message": f"{NAME} への送信に失敗しました"})
+    assert NAME not in out and "- エラー: [REDACTED]" in out
+
+
+def test_comment_and_notification_are_masked(masked_audit):
+    for event in ({"type": "Comment", "public": True, "body": f"{NAME}です"},
+                  {"type": "Notification", "subject": f"{NAME} 様"}):
+        assert NAME not in masked_audit(event, include_comments=True, include_notifications=True)
+
+
+def test_structured_values_stay_readable_when_masked(masked_audit):
+    out = masked_audit({"type": "Change", "field_name": "604", "value": ["light", "ac"], "previous_value": ["light"]})
+    assert "- 対応機器: +エアコン" in out
+    out = masked_audit({"type": "Change", "field_name": "604", "value": None, "previous_value": "light ac"})
+    assert "- 対応機器: 照明, エアコン → （空）" in out
+    out = masked_audit({"type": "Change", "field_name": "500", "value": "model_x", "previous_value": "model_y"})
+    assert "- 製品名: Model Y → Model X" in out
+    out = masked_audit({"type": "Change", "field_name": "tags", "value": ["web", "wifi"], "previous_value": ["web"]})
+    assert "- タグ: +wifi" in out
