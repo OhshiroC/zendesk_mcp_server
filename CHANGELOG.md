@@ -1,5 +1,10 @@
 # Changelog
 
+## [v2.5.2](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.5.1...v2.5.2) - 2026-12-24
+
+- feat: チケットにタグを追加する add_ticket_tags を追加する by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/28
+- fix: 公開中のヘルプ記事の変更を既定で拒否し、記事用の許可設定を分ける by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/30
+
 ## [v2.5.1](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.5.0...v2.5.1) - 2026-12-17
 
 - fix: get_ticket_audits で満足度コメントなどの自由記述を伏せ、ID や英語の表示を名前・日本語にする by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/26
