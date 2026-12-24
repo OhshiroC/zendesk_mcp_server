@@ -187,19 +187,22 @@ def test_warns_when_zendesk_ignores_author(enabled, zd, monkeypatch):
 # ── 記事公開ガード ────────────────────────────────────
 
 def test_kb_publish_refused_when_disabled(monkeypatch, zd):
-    monkeypatch.setattr(server, "ENABLE_SENSITIVE_WRITES", False)
+    monkeypatch.setattr(server, "ENABLE_KB_PUBLISH", False)
     assert "無効化" in server.tool_update_kb_article({"article_id": 1, "draft": False})
     zd[1].assert_not_called()
 
 
 def test_kb_draft_update_still_allowed_when_disabled(monkeypatch, zd):
-    monkeypatch.setattr(server, "ENABLE_SENSITIVE_WRITES", False)
+    monkeypatch.setattr(server, "ENABLE_KB_PUBLISH", False)
+    zd[0].side_effect = None
+    zd[0].return_value = {"translation": {"draft": True}}
     zd[1].return_value = {"translation": {"draft": True, "title": "t"}}
     server.tool_update_kb_article({"article_id": 1, "draft": True, "body": "b"})
     zd[1].assert_called_once()
 
 
-def test_kb_publish_allowed_when_enabled(enabled, zd):
+def test_kb_publish_allowed_when_enabled(monkeypatch, zd):
+    monkeypatch.setattr(server, "ENABLE_KB_PUBLISH", True)
     zd[1].return_value = {"translation": {"draft": False, "title": "t"}}
     assert "公開済み" in server.tool_update_kb_article({"article_id": 1, "draft": False})
 

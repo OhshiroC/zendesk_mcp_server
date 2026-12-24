@@ -123,9 +123,14 @@ def _parse_opt_in_env(value: str | None) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
-# 誤爆すると外部・顧客に影響しうる書き込み (チケットへの社内メモ投稿・タグ付与、ヘルプ記事の公開) の許可。
-# デフォルト OFF。OFF の間は add_internal_note と add_ticket_tags を tools/list に出さず、記事の公開も拒否する。
+# 誤爆すると顧客や運用に影響しうるチケットへの書き込み (社内メモの投稿・タグの追加) の許可。
+# デフォルト OFF。OFF の間は add_internal_note と add_ticket_tags を tools/list に出さず、実行も拒否する。
 ENABLE_SENSITIVE_WRITES = _parse_opt_in_env(os.environ.get("ZENDESK_ENABLE_SENSITIVE_WRITES"))
+
+# ヘルプ記事の公開と、公開中の記事の変更 (下書きに戻す操作を含む) の許可。デフォルト OFF。
+# 社内メモのために ENABLE_SENSITIVE_WRITES をオンにした人の公開記事も守れるよう、別の設定にしている。
+# そのため ENABLE_SENSITIVE_WRITES がオンでも、こちらは自動ではオンにしない。
+ENABLE_KB_PUBLISH = _parse_opt_in_env(os.environ.get("ZENDESK_ENABLE_KB_PUBLISH"))
 
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-']+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
 
@@ -1090,14 +1095,14 @@ TOOLS = [
     },
     {
         "name": "update_kb_article",
-        "description": "既存のヘルプ記事を更新する。タイトル・本文・下書き状態を変更できる。article_idはget_kb_articleやlist_kb_articlesで取得できる",
+        "description": "既存のヘルプ記事を更新する。タイトル・本文・下書き状態を変更できる。公開中の記事の変更（下書きに戻す操作を含む）と記事の公開は、「ヘルプ記事の公開・公開中の変更を許可」がオンのときだけ可能で、オフのときは下書きの記事だけを更新できる。article_idはget_kb_articleやlist_kb_articlesで取得できる",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "article_id": {"type": "integer", "description": "更新対象の記事ID"},
                 "title":      {"type": "string",  "description": "新しいタイトル（省略時は変更なし）"},
                 "body":       {"type": "string",  "description": "新しい本文（HTML形式）（省略時は変更なし）。本文の {{icon:ファイル名.png|代替テキスト|大きさ}}（設定の「アイコン画像のフォルダ」の PNG）と {{image:/絶対パス/画像.png|代替テキスト|大きさ}}（手元の任意の画像）は、記事に添付して <img> に置き換える。大きさは width=数字 か height=数字（px。片方からもう片方は縦横比で決まる）。省略すると icon は 18px、image は元の大きさ"},
-                "draft":      {"type": "boolean", "description": "Trueで下書きに戻す、Falseで公開（省略時は変更なし）。公開は「社内メモ投稿・記事公開を許可」がオンのときだけ可能"},
+                "draft":      {"type": "boolean", "description": "Trueで下書きに戻す、Falseで公開（省略時は変更なし）。公開と、公開中の記事を下書きに戻す操作は「ヘルプ記事の公開・公開中の変更を許可」がオンのときだけ可能"},
                 "locale":     {"type": "string",  "description": "言語コード（デフォルト: ja）", "default": "ja"},
             },
             "required": ["article_id"],
@@ -2295,34 +2300,55 @@ def tool_create_kb_article(args: dict) -> str:
     return "\n".join(lines)
 
 
+def _published_kb_refusal(path: str) -> str:
+    """ENABLE_KB_PUBLISH が OFF のとき、path の translation を更新してよいかを調べる。拒否する理由を返し、下書きなら空文字。
+    下書きだと確かめられたときだけ許可し、状態を読めないときは拒否する。"""
+    try:
+        draft = (zd_get(path).get("translation") or {}).get("draft")
+    except AuthRequired:
+        raise  # 認可 URL を利用者に見せる必要があるので、そのまま handle に渡す
+    except Exception as e:
+        return f"記事が下書きかどうかを確認できませんでした（{e}）。記事は更新していません。"
+    if draft is True:
+        return ""
+    if draft is False:
+        return (
+            "公開中の記事の変更（下書きに戻す操作を含む）は無効化されています。記事は更新していません。"
+            "変更するには、拡張機能の設定で「ヘルプ記事の公開・公開中の変更を許可」をオンにしてください。"
+        )
+    return "記事が下書きかどうかを確認できませんでした（応答に下書き状態がありません）。記事は更新していません。"
+
+
 def tool_update_kb_article(args: dict) -> str:
     article_id = args["article_id"]
     locale     = args.get("locale", "ja")
-    payload    = {}
+    path       = f"/help_center/articles/{article_id}/translations/{locale}.json"
+    payload    = {k: args[k] for k in ("title", "body", "draft") if k in args}
     icons: dict = {}
-    if "title" in args:
-        payload["title"] = args["title"]
-    if "body" in args:
-        try:
-            icons = _load_icons(args["body"], "記事")
-        except ValueError as e:
-            return f"{e} 記事は更新していません。"
-        payload["body"] = args["body"]
-    if "draft" in args:
-        if args["draft"] is False and not ENABLE_SENSITIVE_WRITES:
-            return (
-                "記事の公開は無効化されています。下書きのまま更新するか、拡張機能の設定で"
-                "「社内メモ投稿・記事公開を許可」をオンにしてください。"
-            )
-        payload["draft"] = args["draft"]
     if not payload:
         return "更新内容が指定されていません。title / body / draft のいずれかを指定してください。"
+    if not ENABLE_KB_PUBLISH:
+        # "false" や 0 も Zendesk 側で「公開」と解釈されうるので、True 以外はすべて公開とみなす
+        if "draft" in payload and payload["draft"] is not True:
+            return (
+                "記事の公開は無効化されています。下書きのまま更新するか、拡張機能の設定で"
+                "「ヘルプ記事の公開・公開中の変更を許可」をオンにしてください。"
+            )
+        # 画像を読んだりアップロードしたりする前に判定する
+        refusal = _published_kb_refusal(path)
+        if refusal:
+            return refusal
+    if "body" in payload:
+        try:
+            icons = _load_icons(payload["body"], "記事")
+        except ValueError as e:
+            return f"{e} 記事は更新していません。"
     if icons:
         try:
             payload["body"] = _embed_kb_icons(article_id, payload["body"], icons)
         except Exception as e:
             return f"画像を記事に添付できませんでした（{e}）。記事は更新していません。"
-    data    = zd_put(f"/help_center/articles/{article_id}/translations/{locale}.json", {"translation": payload})
+    data    = zd_put(path, {"translation": payload})
     article = data.get("translation", {})
     draft_status = "下書き（draft）" if article.get("draft") else "公開済み"
     lines = [
@@ -2586,7 +2612,7 @@ def _embed_kb_icons(article_id, body: str, items: dict) -> str:
 
 def tool_add_internal_note(args: dict) -> str:
     if not ENABLE_SENSITIVE_WRITES:
-        return "社内メモの投稿は無効化されています。拡張機能の設定で「社内メモ投稿・記事公開を許可」をオンにしてください。"
+        return "社内メモの投稿は無効化されています。拡張機能の設定で「社内メモ・タグ付けを許可」をオンにしてください。"
     tid  = int(args["ticket_id"])
     body = args.get("body") or ""
     kind = args.get("kind") or "memo"
@@ -2716,7 +2742,7 @@ _TAG_HTTP_ERRORS = {
 
 def tool_add_ticket_tags(args: dict) -> str:
     if not ENABLE_SENSITIVE_WRITES:
-        return "タグの付与は無効化されています。拡張機能の設定で「社内メモ投稿・記事公開を許可」をオンにしてください。"
+        return "タグの付与は無効化されています。拡張機能の設定で「社内メモ・タグ付けを許可」をオンにしてください。"
     tid = int(args["ticket_id"])
     try:
         tags = _normalize_tags(args.get("tags"))
