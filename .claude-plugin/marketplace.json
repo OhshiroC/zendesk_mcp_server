@@ -8,7 +8,7 @@
     {
       "name": "zendesk-mcp-server",
       "source": "./",
-      "description": "Zendesk を Claude から直接操作する MCP サーバー（チケット・ナレッジベース・ユーザー・CSAT の21ツール）"
+      "description": "Zendesk を Claude から直接操作する MCP サーバー（チケット・ナレッジベース・ユーザー・CSAT の22ツール）"
     }
   ]
 }
