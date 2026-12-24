@@ -941,12 +941,17 @@ TOOLS = [
     },
     {
         "name": "get_kb_article",
-        "description": "ナレッジベース記事IDを指定して本文全体を取得する",
+        "description": (
+            "ナレッジベース記事IDを指定して本文全体と、公開状態（下書き/公開中）・言語・URLを取得する。"
+            "update_kb_article で本文を編集する前は、リンク・画像・見出しを失わないよう format=\"html\" で取得すること"
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "article_id": {"type": "integer", "description": "KB記事ID"},
                 "locale":     {"type": "string",  "description": "言語コード（例: ja, en-us）。省略時はデフォルト言語", "default": ""},
+                "format":     {"type": "string",  "enum": ["text", "html"], "default": "text",
+                               "description": "text: タグを除いた本文（デフォルト。内容を読むとき） / html: 元の HTML のままの本文（編集するとき）"},
             },
             "required": ["article_id"],
         },
@@ -1101,7 +1106,7 @@ TOOLS = [
             "properties": {
                 "article_id": {"type": "integer", "description": "更新対象の記事ID"},
                 "title":      {"type": "string",  "description": "新しいタイトル（省略時は変更なし）"},
-                "body":       {"type": "string",  "description": "新しい本文（HTML形式）（省略時は変更なし）。本文の {{icon:ファイル名.png|代替テキスト|大きさ}}（設定の「アイコン画像のフォルダ」の PNG）と {{image:/絶対パス/画像.png|代替テキスト|大きさ}}（手元の任意の画像）は、記事に添付して <img> に置き換える。大きさは width=数字 か height=数字（px。片方からもう片方は縦横比で決まる）。省略すると icon は 18px、image は元の大きさ"},
+                "body":       {"type": "string",  "description": "新しい本文（HTML形式）（省略時は変更なし）。本文全体の置き換えなので、一部だけ直すときも get_kb_article の format=\"html\" で同じ言語の本文を取得し、それを直した全文を渡す。本文の {{icon:ファイル名.png|代替テキスト|大きさ}}（設定の「アイコン画像のフォルダ」の PNG）と {{image:/絶対パス/画像.png|代替テキスト|大きさ}}（手元の任意の画像）は、記事に添付して <img> に置き換える。大きさは width=数字 か height=数字（px。片方からもう片方は縦横比で決まる）。省略すると icon は 18px、image は元の大きさ"},
                 "draft":      {"type": "boolean", "description": "Trueで下書きに戻す、Falseで公開（省略時は変更なし）。公開と、公開中の記事を下書きに戻す操作は「ヘルプ記事の公開・公開中の変更を許可」がオンのときだけ可能"},
                 "locale":     {"type": "string",  "description": "言語コード（デフォルト: ja）", "default": "ja"},
             },
@@ -2064,19 +2069,31 @@ def tool_list_kb_articles(args: dict) -> str:
 def tool_get_kb_article(args: dict) -> str:
     article_id = args["article_id"]
     locale     = args.get("locale", "")
+    fmt        = args.get("format") or "text"
+    if fmt not in ("text", "html"):
+        return f"format は text か html を指定してください（指定値: {fmt!r}）。"
     path       = f"/help_center/articles/{article_id}.json"
     if locale:
         path = f"/help_center/locales/{locale}/articles/{article_id}.json"
     data    = zd_get(path)
     article = data.get("article", {})
 
-    body = re.sub(r"<[^>]+>", "", article.get("body", ""))
-    body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    body = article.get("body") or ""
+    if fmt == "html":
+        # そのまま編集して update_kb_article に渡せるよう、本文には手を加えない
+        body = f"--- 本文（HTML） ---\n{body}"
+    else:
+        body = re.sub(r"<[^>]+>", "", body)
+        body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    # draft は取得した言語の記事の状態。応答に無いときに「公開中」と決めつけない
+    status = {True: "下書き", False: "公開中"}.get(article.get("draft"), "不明")
 
     return (
         f"# {article.get('title','（タイトルなし）')}\n\n"
         f"ID: {article.get('id')} | セクション: {article.get('section_id','?')} | "
-        f"更新: {article.get('updated_at','?')[:10]}\n\n"
+        f"更新: {article.get('updated_at','?')[:10]}\n"
+        f"ステータス: {status} | 言語: {article.get('locale') or locale or '不明'} | "
+        f"URL: {article.get('html_url') or 'なし'}\n\n"
         f"{body}"
     )
 
