@@ -123,8 +123,8 @@ def _parse_opt_in_env(value: str | None) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
-# 誤爆すると外部・顧客に影響しうる書き込み (チケットへの社内メモ投稿、ヘルプ記事の公開) の許可。
-# デフォルト OFF。OFF の間は add_internal_note を tools/list に出さず、記事の公開も拒否する。
+# 誤爆すると外部・顧客に影響しうる書き込み (チケットへの社内メモ投稿・タグ付与、ヘルプ記事の公開) の許可。
+# デフォルト OFF。OFF の間は add_internal_note と add_ticket_tags を tools/list に出さず、記事の公開も拒否する。
 ENABLE_SENSITIVE_WRITES = _parse_opt_in_env(os.environ.get("ZENDESK_ENABLE_SENSITIVE_WRITES"))
 
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-']+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
@@ -1033,6 +1033,25 @@ TOOLS = [
                               "description": "memo: 通常の社内メモ（デフォルト） / draft: 顧客への返信の下書き"},
             },
             "required": ["ticket_id", "body"],
+        },
+    },
+    {
+        "name": "add_ticket_tags",
+        "description": (
+            "チケットにタグを追加する。既存のタグは残る（置き換え・削除はできない）。終了済み（closed）のチケットには追加できない。"
+            "タグの追加でトリガーや自動化が動くことがあり、カスタムフィールドの選択肢の値と同じタグを付けると"
+            "そのフィールドの値も変わりうる（ドロップダウンの別の値がすでに入っているときは追加しない）。"
+            "ユーザーに頼まれたタグだけを付けること。"
+            "表記ゆれを避けるため、既存のタグ名は get_ticket や search_tickets で確認できる"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticket_id": {"type": "integer", "description": "タグを追加するチケットID"},
+                "tags":      {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                              "description": "追加するタグのリスト（例: ['要望', 'vip']）。使えるのは文字・数字と - _ : / だけ（空白は不可）。英字は小文字にそろえる"},
+            },
+            "required": ["ticket_id", "tags"],
         },
     },
     {
@@ -2643,6 +2662,120 @@ def tool_add_internal_note(args: dict) -> str:
     return "\n".join(lines)
 
 
+# ── タグ付与 ──────────────────────────────────────────────
+
+# Zendesk のタグに使えるのは文字 (日本語等も可)・数字と - _ : / だけ。それ以外は保存時に消える。
+_TAG_RE = re.compile(r"[\w\-:/]+")
+
+
+def _normalize_tags(raw) -> list[str]:
+    """入力のタグを検証し、小文字化・重複除去して返す。使えないタグがあれば ValueError。"""
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list) or not all(isinstance(t, str) for t in raw):
+        raise ValueError("tags は文字列のリストで指定してください。")
+    tags = list(dict.fromkeys(t.strip().lower() for t in raw if t.strip()))
+    if not tags:
+        raise ValueError("追加するタグが指定されていません。")
+    bad = [t for t in tags if not _TAG_RE.fullmatch(t)]
+    if bad:
+        raise ValueError(
+            f"使えない文字を含むタグがあります: {', '.join(repr(t) for t in bad)}。"
+            "使えるのは文字・数字と - _ : / だけです（空白・カンマは不可）。"
+        )
+    return tags
+
+
+def _check_field_tags(new: list[str], before: set[str]) -> tuple[list[str], list[str]]:
+    """カスタムフィールドの値と同じタグを調べ、(連動するフィールドの説明, 競合の説明) を返す。
+
+    競合: 1 つしか選べないドロップダウンで、別の選択肢のタグがすでに付いている (か同時に指定された) もの。
+    元の値のタグが消えるおそれがある。"""
+    linked, conflicts = [], []
+    for f in _TICKET_FIELD_DEFS or []:
+        title  = f.get("title", "")
+        values = {str(o["value"]).lower() for o in (f.get("custom_field_options") or []) if o.get("value") is not None}
+        if f.get("tag"):
+            values.add(str(f["tag"]).lower())
+        hit = [t for t in new if t in values]
+        linked += [f"{t} → {title}" for t in hit]
+        if hit and f.get("type") == "tagger":
+            chosen = sorted(before & values) + hit
+            if len(chosen) > 1:
+                conflicts.append(f"{title}（{', '.join(chosen)}）")
+    return linked, conflicts
+
+
+_TAG_HTTP_ERRORS = {
+    403: "このチケットを更新する権限がありません。",
+    404: "チケットが見つかりません。",
+    409: "同時に別の更新がありました。もう一度実行してください。",
+    422: "チケットの状態や必須項目などの制約で更新できない可能性があります。",
+}
+
+
+def tool_add_ticket_tags(args: dict) -> str:
+    if not ENABLE_SENSITIVE_WRITES:
+        return "タグの付与は無効化されています。拡張機能の設定で「社内メモ投稿・記事公開を許可」をオンにしてください。"
+    tid = int(args["ticket_id"])
+    try:
+        tags = _normalize_tags(args.get("tags"))
+    except ValueError as e:
+        return f"{e} タグは追加していません。"
+
+    ticket = zd_get(f"/tickets/{tid}.json")["ticket"]
+    before = {t.lower() for t in ticket.get("tags") or []}
+    new    = [t for t in tags if t not in before]
+    if not new:
+        return f"チケット #{tid} には指定したタグがすべて付いています（{', '.join(tags)}）。変更はありません。"
+    if ticket.get("status") == "closed":
+        return f"チケット #{tid} は終了済み（closed）のため、タグを追加できません。"
+
+    _ticket_field_titles()
+    linked, conflicts = _check_field_tags(new, before)
+    if conflicts:
+        return (
+            f"1つしか選べないカスタムフィールドの値と同じタグが重なります: {' / '.join(conflicts)}。"
+            "元の値のタグが消えるおそれがあるため、タグは追加していません。Zendesk 上でフィールドの値を変更してください。"
+        )
+
+    # PUT は既存タグを残したまま追加する (POST は置き換え)。safe_update を付けると、
+    # 読み取った後に別の更新があったときは 409 になり、他の人が付けたタグを消さずに済む。
+    payload = {"tags": new, "updated_stamp": ticket["updated_at"], "safe_update": "true"}
+    try:
+        after = zd_put(f"/tickets/{tid}/tags.json", payload).get("tags") or []
+    except urllib.error.HTTPError as e:
+        if e.code in _TAG_HTTP_ERRORS:
+            raise RuntimeError(f"チケット #{tid} にタグを追加できませんでした（{e}）。{_TAG_HTTP_ERRORS[e.code]}") from e
+        raise
+    except OSError as e:    # タイムアウト・切断。Zendesk 側では処理が済んでいるかもしれない
+        raise RuntimeError(
+            f"チケット #{tid} へのタグ追加の結果を確認できませんでした（{e}）。追加済みの可能性があります。"
+            "もう一度実行しても、付いているタグは二重には付きません。"
+        ) from e
+
+    after_set = {a.lower() for a in after}
+    missing   = [t for t in new if t not in after_set]
+    lost      = sorted(before - after_set)
+    lines = []
+    if missing:
+        lines.append(f"⚠️ 追加できなかったタグ: {', '.join(missing)}")
+    if lost:
+        lines.append(f"⚠️ 元のタグが消えています: {', '.join(lost)}")
+    lines.append(f"追加したタグ: {', '.join(t for t in new if t in after_set) or 'なし'}")
+    already = [t for t in tags if t in before]
+    if already:
+        lines.append(f"すでに付いていたタグ: {', '.join(already)}")
+    lines.append(f"現在のタグ: {', '.join(after) or 'なし'}")
+    if linked:
+        lines.append(f"⚠️ カスタムフィールドの値と同じタグです。フィールドの値も変わった可能性があります: {' / '.join(linked)}")
+    elif _TICKET_FIELD_TITLES is None:
+        lines.append("⚠️ カスタムフィールドの定義を取得できず、フィールドの値と同じタグかどうかは確認できていません。")
+    if missing or lost:
+        raise RuntimeError("\n".join([f"チケット #{tid} のタグが想定どおりに更新されていません。Zendesk 上で確認してください。"] + lines))
+    return "\n".join(["# タグを追加しました", "", f"チケット: #{tid}"] + lines)
+
+
 # KB ツールは記事本文(サポート窓口の連絡先等)を返すため、regex マスクの対象外にする。
 # Spec の Non-Goal「KB 記事本文のマスク」を尊重する。
 _MASK_EXEMPT_TOOLS = {
@@ -2670,11 +2803,12 @@ TOOL_HANDLERS = {
     "create_kb_article":  tool_create_kb_article,
     "update_kb_article":  tool_update_kb_article,
     "add_internal_note":  tool_add_internal_note,
+    "add_ticket_tags":    tool_add_ticket_tags,
     "compare_draft_replies": tool_compare_draft_replies,
 }
 
 # ENABLE_SENSITIVE_WRITES が OFF のとき tools/list から隠すツール
-_SENSITIVE_TOOLS = {"add_internal_note"}
+_SENSITIVE_TOOLS = {"add_internal_note", "add_ticket_tags"}
 
 
 def _visible_tools() -> list:
