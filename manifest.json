@@ -3,7 +3,7 @@
   "name": "zendesk-mcp-server",
   "display_name": "Zendesk MCP Server",
   "version": "2.5.1",
-  "description": "Zendesk を Claude から直接操作する MCP サーバー（チケット・ナレッジベース・ユーザー・CSAT の19ツール）",
+  "description": "Zendesk を Claude から直接操作する MCP サーバー（チケット・ナレッジベース・ユーザー・CSAT の20ツール）",
   "author": {
     "name": "OhshiroC"
   },
@@ -52,7 +52,7 @@
     "enable_sensitive_writes": {
       "type": "boolean",
       "title": "社内メモ投稿・記事公開を許可",
-      "description": "オンにすると、チケットへの社内メモ（非公開コメント）の投稿と、ヘルプ記事の公開ができるようになります。公開返信を送る機能はありません。",
+      "description": "オンにすると、チケットへの社内メモ（非公開コメント）の投稿・タグの追加と、ヘルプ記事の公開ができるようになります。公開返信を送る機能はありません。",
       "required": false,
       "default": false
     },
