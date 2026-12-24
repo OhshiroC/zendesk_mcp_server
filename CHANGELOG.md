@@ -1,5 +1,12 @@
 # Changelog
 
+## [v2.6.0](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.5.2...v2.6.0) - 2026-12-24
+
+- fix: get_ticket_audits でリスト形式の値とエラー文の氏名・住所をマスクする by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/31
+- feat: get_kb_article で記事の HTML と公開状態を取得できるようにする by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/32
+- feat: チケットの添付ファイルを一覧表示し、画像を見られるようにする by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/34
+- feat: チケットに添付された CSV・テキスト・PDF の中身を読めるようにする by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/35
+
 ## [v2.5.2](https://github.com/OhshiroC/zendesk_mcp_server/compare/v2.5.1...v2.5.2) - 2026-12-24
 
 - feat: チケットにタグを追加する add_ticket_tags を追加する by @OhshiroC in https://github.com/OhshiroC/zendesk_mcp_server/pull/28
