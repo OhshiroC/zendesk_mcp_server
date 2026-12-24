@@ -3,7 +3,7 @@
   "name": "zendesk-mcp-server",
   "display_name": "Zendesk MCP Server",
   "version": "2.5.2",
-  "description": "Zendesk を Claude から直接操作する MCP サーバー（チケット・ナレッジベース・ユーザー・CSAT の20ツール）",
+  "description": "Zendesk を Claude から直接操作する MCP サーバー（チケット・ナレッジベース・ユーザー・CSAT の21ツール）",
   "author": {
     "name": "OhshiroC"
   },
@@ -24,6 +24,7 @@
         "ZENDESK_MASK_PII": "${user_config.mask_pii}",
         "ZENDESK_ENABLE_SENSITIVE_WRITES": "${user_config.enable_sensitive_writes}",
         "ZENDESK_ENABLE_KB_PUBLISH": "${user_config.enable_kb_publish}",
+        "ZENDESK_ENABLE_TICKET_IMAGES": "${user_config.enable_ticket_images}",
         "ZENDESK_NOTE_AUTHOR_ID": "${user_config.note_author_id}",
         "ZENDESK_ICON_DIR": "${user_config.icon_dir}",
         "PYTHONUTF8": "1"
@@ -61,6 +62,13 @@
       "type": "boolean",
       "title": "ヘルプ記事の公開・公開中の変更を許可",
       "description": "オンにすると、ヘルプ記事の公開と、公開中の記事の変更（下書きに戻す操作を含む）ができるようになります。オフの間も、下書きの作成と下書きの記事の更新はできます。",
+      "required": false,
+      "default": false
+    },
+    "enable_ticket_images": {
+      "type": "boolean",
+      "title": "チケットの画像の表示を許可",
+      "description": "オンにすると、チケットに添付された画像（スクリーンショットや写真）を Claude が見られるようになります。画像の中に写った氏名・住所・電話番号などは、PII マスキングがオンでもマスクされず、そのまま LLM へ送信されます。社内規程・顧客との契約を確認してからオンにしてください。オフの間も、添付ファイルの名前・種類・大きさは表示されます。",
       "required": false,
       "default": false
     },
