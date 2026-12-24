@@ -48,7 +48,7 @@ Claude Desktop の UV ランタイムが Python ごと自動で用意するた�
 |---|---|
 | `search_kb_articles` | KB記事をキーワードで全文検索 |
 | `list_kb_articles` | KB記事一覧（セクション絞り込み可） |
-| `get_kb_article` | 記事IDを指定して本文全体を取得 |
+| `get_kb_article` | 記事IDを指定して本文全体と、公開状態（下書き/公開中）・言語・URL を取得。`format: "html"` にすると元の HTML のまま返す（既定はタグを除いた本文）。`update_kb_article` の本文は全体の置き換えなので、編集前は `html` で取得する |
 | `list_kb_categories` | カテゴリ一覧を取得 |
 | `list_kb_sections` | セクション一覧を取得（カテゴリ絞り込み可） |
 | `create_kb_article` | 記事を下書きとして新規作成。本文の画像タグは記事に添付して入れる（下記「本文に画像を入れる」参照） |
