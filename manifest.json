@@ -3,7 +3,7 @@
   "name": "zendesk-mcp-server",
   "display_name": "Zendesk MCP Server",
   "version": "2.5.2",
-  "description": "Zendesk を Claude から直接操作する MCP サーバー（チケット・ナレッジベース・ユーザー・CSAT の21ツール）",
+  "description": "Zendesk を Claude から直接操作する MCP サーバー（チケット・ナレッジベース・ユーザー・CSAT の22ツール）",
   "author": {
     "name": "OhshiroC"
   },
@@ -25,6 +25,7 @@
         "ZENDESK_ENABLE_SENSITIVE_WRITES": "${user_config.enable_sensitive_writes}",
         "ZENDESK_ENABLE_KB_PUBLISH": "${user_config.enable_kb_publish}",
         "ZENDESK_ENABLE_TICKET_IMAGES": "${user_config.enable_ticket_images}",
+        "ZENDESK_ENABLE_TICKET_FILES": "${user_config.enable_ticket_files}",
         "ZENDESK_NOTE_AUTHOR_ID": "${user_config.note_author_id}",
         "ZENDESK_ICON_DIR": "${user_config.icon_dir}",
         "PYTHONUTF8": "1"
@@ -69,6 +70,13 @@
       "type": "boolean",
       "title": "チケットの画像の表示を許可",
       "description": "オンにすると、チケットに添付された画像（スクリーンショットや写真）を Claude が見られるようになります。画像の中に写った氏名・住所・電話番号などは、PII マスキングがオンでもマスクされず、そのまま LLM へ送信されます。社内規程・顧客との契約を確認してからオンにしてください。オフの間も、添付ファイルの名前・種類・大きさは表示されます。",
+      "required": false,
+      "default": false
+    },
+    "enable_ticket_files": {
+      "type": "boolean",
+      "title": "チケットの添付ファイルの読み取りを許可",
+      "description": "オンにすると、チケットに添付された CSV・テキスト・PDF の中身を Claude が読めるようになります。PII マスキングがオンなら氏名・住所などをマスクしますが、取りこぼすことがあります。顧客の一覧などが添付されることもあるため、社内規程・顧客との契約を確認してからオンにしてください。画像は「チケットの画像の表示を許可」で別に許可します。",
       "required": false,
       "default": false
     },
